@@ -124,16 +124,104 @@ async function auditContainment2D(page) {
       }
     }
 
+    const cellLineBoxesBySheet = new Map();
+    for (const el of document.querySelectorAll('.ProseMirror td p')) {
+      const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+        acceptNode: n => (n.parentElement?.closest('.page-break-widget, .document-cell-fragment-overlay')
+          ? NodeFilter.FILTER_REJECT
+          : (n.textContent?.trim()?.length ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT)),
+      });
+      const r = document.createRange();
+      let tn;
+      while ((tn = w.nextNode())) {
+        r.selectNodeContents(tn);
+        for (const rc of r.getClientRects()) {
+          if (rc.width <= 0 || rc.height <= 0) continue;
+          const sIdx = sheets.findIndex(s =>
+            rc.top >= s.usable.top - SUBPIXEL_TOL &&
+            rc.bottom <= s.usable.bottom + SUBPIXEL_TOL &&
+            rc.left >= s.usable.left - SUBPIXEL_TOL &&
+            rc.right <= s.usable.right + SUBPIXEL_TOL
+          );
+          if (sIdx >= 0) {
+            const cur = cellLineBoxesBySheet.get(sIdx) || { top: Infinity, bottom: -Infinity, left: Infinity, right: -Infinity, count: 0 };
+            cur.top = Math.min(cur.top, rc.top);
+            cur.bottom = Math.max(cur.bottom, rc.bottom);
+            cur.left = Math.min(cur.left, rc.left);
+            cur.right = Math.max(cur.right, rc.right);
+            cur.count++;
+            cellLineBoxesBySheet.set(sIdx, cur);
+          }
+        }
+      }
+    }
+
     const frames = Array.from(document.querySelectorAll('.document-cell-fragment-frame')).map(el => {
       const r = el.getBoundingClientRect();
       const cs = getComputedStyle(el);
+      const sheetIdx = sheets.findIndex(s =>
+        r.top >= s.usable.top - BORDER_TOL &&
+        r.bottom <= s.usable.bottom + BORDER_TOL &&
+        r.left >= s.usable.left - BORDER_TOL &&
+        r.right <= s.usable.right + BORDER_TOL
+      );
       return {
-        idx: el.getAttribute('data-fragment-index'),
+        idx: Number(el.getAttribute('data-fragment-index')),
+        sheetIdx,
+        rect: { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height },
         bg: cs.backgroundColor,
+        bgImage: cs.backgroundImage,
+        boxShadow: cs.boxShadow,
         borderTop: cs.borderTopStyle,
         borderBottom: cs.borderBottomStyle,
         singleSheet: evalBox(r, BORDER_TOL).singleSheet,
       };
+    });
+
+    let frameGeomCorrespondenceOk = true;
+    const cellFragSheets = Array.from(cellLineBoxesBySheet.keys()).sort((a, b) => a - b);
+    for (let i = 0; i < frames.length; i++) {
+      const f = frames[i];
+      if (f.idx !== i || !f.singleSheet || f.rect.width <= 0 || f.rect.height <= 0) {
+        frameGeomCorrespondenceOk = false;
+        break;
+      }
+      if (i > 0 && f.sheetIdx !== frames[i - 1].sheetIdx + 1) {
+        frameGeomCorrespondenceOk = false;
+        break;
+      }
+      const lineBox = cellLineBoxesBySheet.get(f.sheetIdx);
+      if (lineBox) {
+        if (f.rect.top > lineBox.top + BORDER_TOL || f.rect.bottom < lineBox.bottom - BORDER_TOL) {
+          frameGeomCorrespondenceOk = false;
+          break;
+        }
+      }
+      if (i === 0 && f.borderBottom !== 'dashed') {
+        frameGeomCorrespondenceOk = false;
+        break;
+      }
+      if (i > 0 && f.borderTop !== 'dashed') {
+        frameGeomCorrespondenceOk = false;
+        break;
+      }
+    }
+    if (cellFragSheets.length > 0 && frames.length > 0) {
+      const frameSheetSet = new Set(frames.map(f => f.sheetIdx));
+      if (!cellFragSheets.every(s => frameSheetSet.has(s))) {
+        frameGeomCorrespondenceOk = false;
+      }
+    }
+
+    const spacers = Array.from(document.querySelectorAll('[data-intrapar-spacer="true"]'));
+    const spacersAllTransparent = spacers.every(sp => {
+      const els = [sp, ...Array.from(sp.children)];
+      return els.every(el => {
+        const cs = getComputedStyle(el);
+        return (cs.backgroundColor === 'rgba(0, 0, 0, 0)' || cs.backgroundColor === 'transparent') &&
+          cs.backgroundImage === 'none' &&
+          cs.boxShadow === 'none';
+      });
     });
 
     const emptyParaSheets = Array.from(document.querySelectorAll('.ProseMirror td p'))
@@ -149,13 +237,49 @@ async function auditContainment2D(page) {
       uncontainedLines,
       uncontainedBlocks,
       frames,
+      framesNonZeroRect: frames.every(f => f.rect.width > 0 && f.rect.height > 0),
+      frameGeomCorrespondenceOk,
       uncontainedFrames: frames.filter(f => !f.singleSheet).length,
-      allFramesTransparent: frames.every(f => f.bg === 'rgba(0, 0, 0, 0)' || f.bg === 'transparent'),
-      spacerCount: document.querySelectorAll('[data-intrapar-spacer="true"]').length,
+      allFramesTransparent: frames.every(f =>
+        (f.bg === 'rgba(0, 0, 0, 0)' || f.bg === 'transparent') &&
+        f.bgImage === 'none' &&
+        f.boxShadow === 'none'
+      ),
+      spacerCount: spacers.length,
+      spacersAllTransparent,
       tdHasFragmentedClass: Array.from(document.querySelectorAll('.ProseMirror td')).some(td => td.classList.contains('document-fragmented-cell')),
       emptyParaSheets,
     };
   });
+}
+
+function assertFragmentedStateConsistency(snapshot, audit, label, { checkBlocks = true } = {}) {
+  const splits = (snapshot?.breaks || []).filter(b => b.reasons.includes('table_cell_intrapar_split'));
+  assert(splits.length >= 1, `${label}: esperada pelo menos 1 fronteira interna ativa`);
+  assert(audit.lineCount > 0, `${label}: esperada contagem não nula de linhas avaliadas`);
+  assert.strictEqual(audit.spacerCount, splits.length, `${label}: quantidade de espaçadores deve coincidir com splits internos`);
+  assert.strictEqual(audit.spacersAllTransparent, true, `${label}: espaçadores devem preservar transparência B1`);
+  assert.strictEqual(audit.tdHasFragmentedClass, true, `${label}: célula fragmentada deve possuir classe document-fragmented-cell`);
+  assert.strictEqual(audit.frames.length, splits.length + 1, `${label}: quantidade de molduras deve ser splits + 1`);
+  assert.strictEqual(audit.framesNonZeroRect, true, `${label}: todas as molduras devem ter dimensões > 0`);
+  assert.strictEqual(audit.allFramesTransparent, true, `${label}: molduras devem preservar transparência B1`);
+  assert.strictEqual(audit.frameGeomCorrespondenceOk, true, `${label}: molduras devem corresponder geometricamente aos fragmentos`);
+  assert.strictEqual(audit.uncontainedLines, 0, `${label}: linhas fora da área útil`);
+  if (checkBlocks) {
+    assert.strictEqual(audit.uncontainedBlocks, 0, `${label}: blocos inteiros fora da área útil`);
+  }
+  assert.strictEqual(audit.uncontainedFrames, 0, `${label}: molduras fora da área útil`);
+}
+
+function assertObsoleteEffectsRemoved(snapshot, audit, label) {
+  assert.strictEqual(
+    (snapshot?.breaks || []).some(b => b.reasons.includes('table_cell_intrapar_split')),
+    false,
+    `${label}: fronteira interna obsoleta não removida`
+  );
+  assert.strictEqual(audit.spacerCount, 0, `${label}: espaçadores intracelulares obsoletos devem ser removidos`);
+  assert.strictEqual(audit.frames.length, 0, `${label}: molduras fragmentadas obsoletas devem ser removidas`);
+  assert.strictEqual(audit.tdHasFragmentedClass, false, `${label}: classe document-fragmented-cell deve ser removida`);
 }
 
 async function run() {
@@ -223,11 +347,7 @@ async function run() {
     const firstManual = sRc01.breaks.find(b => b.reasons.includes('manual_page_break'));
     assert(firstManual, 'RC-01: quebra manual prévia esperada');
     assert(sRc01.breaks.some(b => b.origin === 'automatic' && b.pos < firstManual.pos), 'RC-01: quebra automática prévia esperada');
-    assert(sRc01.breaks.some(b => b.reasons.includes('table_cell_intrapar_split')), 'RC-01: quebra intracelular esperada');
-    assert.strictEqual(aRc01.uncontainedLines, 0, 'RC-01: linhas fora da área útil');
-    assert.strictEqual(aRc01.uncontainedBlocks, 0, 'RC-01: blocos inteiros fora da área útil');
-    assert.strictEqual(aRc01.uncontainedFrames, 0, 'RC-01: molduras fora da área útil');
-    assert.strictEqual(aRc01.allFramesTransparent, true, 'RC-01: molduras devem ser transparentes (B1)');
+    assertFragmentedStateConsistency(sRc01, aRc01, 'RC-01');
 
     // 2. Transporte admissível seguido de fragmentação + manutenção pós-edição
     const docTransportSplit = {
@@ -253,8 +373,7 @@ async function run() {
     assert(sTr.breaks.some(b => b.reasons.includes('table_cell_start_transport')), 'CV-01: transporte inicial esperado');
     const trSplit = sTr.breaks.find(b => b.reasons.includes('table_cell_intrapar_split'));
     assert(trSplit, 'CV-01: fragmentação pós-transporte esperada');
-    assert.strictEqual(aTr.uncontainedLines, 0, 'CV-01: linhas fora após transporte+split');
-    assert.strictEqual(aTr.uncontainedFrames, 0, 'CV-01: molduras fora após transporte+split');
+    assertFragmentedStateConsistency(sTr, aTr, 'CV-01 pre-edit');
 
     await page.evaluate(async (posEdit) => {
       window.__fragSuite.instance.editor.chain().focus().insertContentAt(Math.max(10, posEdit - 200), ' INSERCAO EXTRA DINAMICA PARA RECALCULO GEOMETRICO. '.repeat(3)).run();
@@ -263,8 +382,7 @@ async function run() {
     const aTrPostEdit = await auditContainment2D(page);
     const trSplitAfter = sTrPostEdit.breaks.find(b => b.reasons.includes('table_cell_intrapar_split'));
     assert(trSplitAfter && trSplitAfter.pos !== trSplit.pos, 'CV-01: fronteira deve acompanhar edição');
-    assert.strictEqual(aTrPostEdit.uncontainedLines, 0, 'CV-01 post-edit: linhas fora da área útil');
-    assert.strictEqual(aTrPostEdit.uncontainedFrames, 0, 'CV-01 post-edit: molduras fora da área útil');
+    assertFragmentedStateConsistency(sTrPostEdit, aTrPostEdit, 'CV-01 post-edit');
 
     // 3. Interbloco com parágrafo vazio na fronteira
     const docEmptyInterblock = {
@@ -286,8 +404,7 @@ async function run() {
     };
     const sEmptyIb = await settleDoc(page, docEmptyInterblock);
     const aEmptyIb = await auditContainment2D(page);
-    assert(sEmptyIb.breaks.some(b => b.reasons.includes('table_cell_intrapar_split')), 'CA-02: interbloco esperado');
-    assert.strictEqual(aEmptyIb.uncontainedLines, 0, 'CA-02: linhas fora no interbloco');
+    assertFragmentedStateConsistency(sEmptyIb, aEmptyIb, 'CA-02', { checkBlocks: false });
     assert.deepStrictEqual(aEmptyIb.emptyParaSheets, [1], 'CA-02: parágrafo vazio na fronteira deve estar integralmente na folha 2');
 
     // 4. Integridade documental e edição interativa (CP-02: seleção, substituição, Backspace, junção interbloco)
@@ -391,7 +508,7 @@ async function run() {
     assert.deepStrictEqual(actualOp3Doc, expectedOp3Doc, 'CP-02 Op3: JSON divergente após junção interbloco');
     assert.deepStrictEqual(await extractDomCellParagraphs(page), extractParagraphTexts(expectedOp3Doc), 'CP-02 Op3: array DOM de parágrafos divergente');
 
-    // 5. Ciclo visual B1, impressão (pageGap=0) e restauração (CV-03)
+    // 5. Ciclo visual B1, impressão (pageGap=0) e restauração (CV-03 / TP-03)
     const sBeforePrint = await settleDoc(page, {
       type: 'doc',
       content: [{
@@ -406,30 +523,52 @@ async function run() {
         }],
       }],
     });
+    const aBeforePrint = await auditContainment2D(page);
+    assertFragmentedStateConsistency(sBeforePrint, aBeforePrint, 'CV-03 pre-print');
+
     const printRes = await page.evaluate(async () => {
       const session = await window.__fragSuite.preparePrintSession();
       window.__printSession = session;
       return {
         hasPrintClass: document.body.classList.contains('print-mode'),
+        snapshot: session.snapshot,
         breaks: session.snapshot.breaks,
         diags: session.snapshot.diagnostics,
-        frames: document.querySelectorAll('.document-cell-fragment-frame').length,
       };
     });
+    const aPrint = await auditContainment2D(page);
     assert.strictEqual(printRes.hasPrintClass, true, 'CV-03: print-mode esperado');
     assert.strictEqual(printRes.diags.length, 0, 'CV-03: diagnósticos inesperados na impressão');
-    assert(printRes.breaks.every((b, i) => Math.abs(b.effectiveDisplacement - (sBeforePrint.breaks[i].effectiveDisplacement - 28)) <= 0.1), 'CV-03: deslocamento pageGap=0 esperado');
+    assertFragmentedStateConsistency(printRes.snapshot, aPrint, 'CV-03 print');
+    assert(printRes.breaks.length > 0, 'CV-03: quebras não vazias esperadas na impressão');
+    assert.strictEqual(printRes.breaks.length, sBeforePrint.breaks.length, 'CV-03: cardinalidade de quebras na impressão deve coincidir com pré-impressão');
+    for (let i = 0; i < printRes.breaks.length; i++) {
+      assert(
+        Math.abs(printRes.breaks[i].effectiveDisplacement - (sBeforePrint.breaks[i].effectiveDisplacement - 28)) <= 0.1,
+        `CV-03: deslocamento pageGap=0 esperado no índice ${i}`
+      );
+    }
 
     const restoreRes = await page.evaluate(async () => {
       await window.__printSession.restore();
       delete window.__printSession;
       const snap = await window.__fragSuite.whenLayoutStable();
-      return { hasPrintClass: document.body.classList.contains('print-mode'), breaks: snap.breaks };
+      return { hasPrintClass: document.body.classList.contains('print-mode'), snap, breaks: snap.breaks };
     });
+    const aRestore = await auditContainment2D(page);
     assert.strictEqual(restoreRes.hasPrintClass, false, 'CV-03: print-mode não removido em restore()');
-    assert.strictEqual(restoreRes.breaks[0].effectiveDisplacement, sBeforePrint.breaks[0].effectiveDisplacement, 'CV-03: deslocamento não restaurado');
+    assertFragmentedStateConsistency(restoreRes.snap, aRestore, 'CV-03 restore');
+    assert.strictEqual(restoreRes.breaks.length, sBeforePrint.breaks.length, 'CV-03: cardinalidade de quebras pós-restore deve coincidir com pré-impressão');
+    for (let i = 0; i < restoreRes.breaks.length; i++) {
+      assert.strictEqual(restoreRes.breaks[i].pos, sBeforePrint.breaks[i].pos, `CV-03: pos divergente após restore no índice ${i}`);
+      assert.deepStrictEqual(restoreRes.breaks[i].reasons, sBeforePrint.breaks[i].reasons, `CV-03: reasons divergentes após restore no índice ${i}`);
+      assert(
+        Math.abs(restoreRes.breaks[i].effectiveDisplacement - sBeforePrint.breaks[i].effectiveDisplacement) <= 0.1,
+        `CV-03: deslocamento não restaurado no índice ${i}`
+      );
+    }
 
-    // 6. Limites, rollback com quebra manual posterior, aninhamento e remoção de efeitos obsoletos (RC-02, RC-03, CA-06)
+    // 6. Limites, rollback com quebra manual posterior, aninhamento e remoção de efeitos obsoletos (RC-02, RC-03, TP-02)
     const sNested = await settleDoc(page, {
       type: 'doc',
       content: [{
@@ -455,10 +594,9 @@ async function run() {
       }],
     });
     const aNested = await auditContainment2D(page);
-    assert.strictEqual(sNested.breaks.some(b => b.reasons.includes('table_cell_intrapar_split')), false, 'RC-02: tabela aninhada fragmentada');
-    assert.strictEqual(aNested.frames.length, 0, 'RC-02: moldura indevida em tabela aninhada');
+    assertObsoleteEffectsRemoved(sNested, aNested, 'RC-02');
 
-    const sOverLimitManual = await settleDoc(page, {
+    const docOverLimitManual = {
       type: 'doc',
       content: [
         {
@@ -467,7 +605,7 @@ async function run() {
             type: 'tableRow',
             content: [{
               type: 'tableCell',
-              attrs: { colspan: 1, rowspan: 1 },
+              attrs: { colspan: 1, rowspan: 1, colwidth: null, align: null },
               content: [{ type: 'paragraph', content: [{ type: 'text', text: makeSegs('Over', 1, 165, 'excede duas fronteiras internas para validar coerencia de rollback e obrigacao manual posterior.') }] }],
             }],
           }],
@@ -475,18 +613,104 @@ async function run() {
         { type: 'pageBreak' },
         { type: 'paragraph', content: [{ type: 'text', text: 'Conteúdo posterior preservado após quebra manual.' }] },
       ],
-    });
+    };
+    const sOverLimitManual = await settleDoc(page, docOverLimitManual);
     const aOver = await auditContainment2D(page);
-    assert.strictEqual(sOverLimitManual.breaks.some(b => b.reasons.includes('table_cell_intrapar_split')), false, 'RC-03: rollback esperado');
+    assertObsoleteEffectsRemoved(sOverLimitManual, aOver, 'RC-03');
     assert(sOverLimitManual.diagnostics.some(d => d.code === 'ROWSPAN_GROUP_EXCEEDS_PAGE'), 'RC-03: diagnóstico de limite esperado');
     assert(sOverLimitManual.breaks.some(b => b.origin === 'manual' && b.reasons.includes('manual_page_break')), 'RC-03: quebra manual posterior preservada');
-    assert.strictEqual(aOver.frames.length, 0, 'RC-03: sem molduras após rollback');
-    assert.strictEqual(aOver.tdHasFragmentedClass, false, 'RC-03: classe fragmentada removida');
+    const actualOverDoc = await page.evaluate(() => window.__fragSuite.instance.editor.getJSON());
+    assert.deepStrictEqual(actualOverDoc, docOverLimitManual, 'RC-03: modelo documental deve permanecer preservado após rollback');
+
+    // 7. Transições de elegibilidade e desaparecimento de fronteiras sobre a mesma célula (TP-01 + TP-02)
+    const docTp01 = {
+      type: 'doc',
+      content: [
+        {
+          type: 'table',
+          content: [{
+            type: 'tableRow',
+            content: [{
+              type: 'tableCell',
+              attrs: { colspan: 1, rowspan: 1, colwidth: null, align: null },
+              content: [{ type: 'paragraph', content: [{ type: 'text', text: makeSegs('Trans', 1, 68, 'transicao de elegibilidade e reducao sobre a mesma celula.') }] }],
+            }],
+          }],
+        },
+        { type: 'pageBreak' },
+        { type: 'paragraph', content: [{ type: 'text', text: 'Parágrafo canônico posterior preservado em todas as transições.' }] },
+      ],
+    };
+    const sTp1 = await settleDoc(page, docTp01);
+    const aTp1 = await auditContainment2D(page);
+    assert.strictEqual(sTp1.diagnostics.length, 0, 'TP-01 estado 1: sem diagnósticos');
+    assertFragmentedStateConsistency(sTp1, aTp1, 'TP-01 estado 1');
+    assert(sTp1.breaks.some(b => b.origin === 'manual' && b.reasons.includes('manual_page_break')), 'TP-01 estado 1: quebra manual posterior esperada');
+    const state1Json = await page.evaluate(() => window.__fragSuite.instance.editor.getJSON());
+    assert.deepStrictEqual(state1Json, docTp01, 'TP-01 estado 1: JSON inicial divergente');
+
+    // Estado 2 -> 3: transação real tornando célula inelegível (mark bold excluída) -> remoção de efeitos obsoletos
+    const tpOffsets = await page.evaluate(() => {
+      const ed = window.__fragSuite.instance.editor;
+      const cell = ed.state.doc.firstChild.firstChild.firstChild;
+      const textStart = 4;
+      const text = cell.firstChild.textContent;
+      ed.chain().setTextSelection({ from: textStart, to: textStart + 10 }).setBold().run();
+      return { textStart, textLen: text.length, seg09Offset: text.indexOf('Trans-Seg-09') };
+    });
+    const sTp2 = await page.evaluate(() => window.__fragSuite.whenLayoutStable());
+    const aTp2 = await auditContainment2D(page);
+    const expectedState2Json = deepClone(state1Json);
+    const fullTpText = expectedState2Json.content[0].content[0].content[0].content[0].content[0].text;
+    expectedState2Json.content[0].content[0].content[0].content[0].content = [
+      { type: 'text', marks: [{ type: 'bold' }], text: fullTpText.slice(0, 10) },
+      { type: 'text', text: fullTpText.slice(10) },
+    ];
+    const actualState2Json = await page.evaluate(() => window.__fragSuite.instance.editor.getJSON());
+    assert.deepStrictEqual(actualState2Json, expectedState2Json, 'TP-01 estado 2: JSON divergente após marca inelegível');
+    assert.deepStrictEqual(await extractDomCellParagraphs(page), extractParagraphTexts(expectedState2Json), 'TP-01 estado 2: DOM divergente');
+    assertObsoleteEffectsRemoved(sTp2, aTp2, 'TP-01 estado 2/3');
+    assert(sTp2.diagnostics.some(d => d.code === 'ROWSPAN_GROUP_EXCEEDS_PAGE'), 'TP-01 estado 2/3: diagnóstico de bloco tabular não fragmentável esperado');
+    assert(sTp2.breaks.some(b => b.origin === 'manual' && b.reasons.includes('manual_page_break')), 'TP-01 estado 2/3: quebra manual canônica deve ser preservada');
+
+    // Estado 4 -> 5: retorno transacional às condições elegíveis (remoção da marca bold) -> redeterminação automática
+    await page.evaluate((textStart) => {
+      window.__fragSuite.instance.editor.chain().setTextSelection({ from: textStart, to: textStart + 10 }).unsetBold().run();
+    }, tpOffsets.textStart);
+    const sTp4 = await page.evaluate(() => window.__fragSuite.whenLayoutStable());
+    const aTp4 = await auditContainment2D(page);
+    const actualState4Json = await page.evaluate(() => window.__fragSuite.instance.editor.getJSON());
+    assert.deepStrictEqual(actualState4Json, docTp01, 'TP-01 estado 4/5: JSON deve retornar integralmente ao estado suportado inicial');
+    assert.deepStrictEqual(await extractDomCellParagraphs(page), extractParagraphTexts(docTp01), 'TP-01 estado 4/5: DOM divergente no retorno');
+    assert.strictEqual(sTp4.diagnostics.length, 0, 'TP-01 estado 4/5: diagnósticos devem desaparecer no retorno');
+    assertFragmentedStateConsistency(sTp4, aTp4, 'TP-01 estado 4/5');
+    assert(sTp4.breaks.some(b => b.origin === 'manual' && b.reasons.includes('manual_page_break')), 'TP-01 estado 4/5: quebra manual posterior preservada');
+
+    // Estado 6: redução real de conteúdo eliminando a necessidade de fragmentação -> desaparecimento limpo
+    assert(tpOffsets.seg09Offset > 0, 'TP-01 estado 6: offset de corte esperado');
+    await page.evaluate(({ textStart, seg09Offset, textLen }) => {
+      window.__fragSuite.instance.editor.chain().deleteRange({
+        from: textStart + seg09Offset - 1,
+        to: textStart + textLen,
+      }).run();
+    }, tpOffsets);
+    const sTp6 = await page.evaluate(() => window.__fragSuite.whenLayoutStable());
+    const aTp6 = await auditContainment2D(page);
+    const expectedState6Json = deepClone(docTp01);
+    expectedState6Json.content[0].content[0].content[0].content[0].content[0].text = fullTpText.slice(0, tpOffsets.seg09Offset - 1);
+    const actualState6Json = await page.evaluate(() => window.__fragSuite.instance.editor.getJSON());
+    assert.deepStrictEqual(actualState6Json, expectedState6Json, 'TP-01 estado 6: JSON divergente após redução de conteúdo');
+    assert.deepStrictEqual(await extractDomCellParagraphs(page), extractParagraphTexts(expectedState6Json), 'TP-01 estado 6: DOM divergente após redução');
+    assert.strictEqual(sTp6.diagnostics.length, 0, 'TP-01 estado 6: sem diagnósticos após redução');
+    assertObsoleteEffectsRemoved(sTp6, aTp6, 'TP-01 estado 6 / TP-02');
+    assert.strictEqual(aTp6.uncontainedLines, 0, 'TP-01 estado 6: linhas fora da área útil');
+    assert.strictEqual(aTp6.uncontainedBlocks, 0, 'TP-01 estado 6: blocos fora da área útil');
+    assert(sTp6.breaks.some(b => b.origin === 'manual' && b.reasons.includes('manual_page_break')), 'TP-01 estado 6: quebra manual canônica preservada');
 
     assert.strictEqual(consoleErrors.length, 0, `Erros no console: ${consoleErrors.join('; ')}`);
     assert.strictEqual(pageErrors.length, 0, `Exceções na página: ${pageErrors.join('; ')}`);
 
-    console.log('TABLE_CELL_FRAGMENTATION_SUITE: PASS (CP-01 2D + CP-02 + CV-03 + RC-02/RC-03)');
+    console.log('TABLE_CELL_FRAGMENTATION_SUITE: PASS (CP-01 2D + CP-02 + CV-03/TP-03 + RC-02/RC-03 + TP-01/TP-02)');
   } finally {
     await browser.close();
     await server.close();
