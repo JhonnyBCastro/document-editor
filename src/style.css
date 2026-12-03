@@ -18,6 +18,21 @@
   white-space: pre-wrap;
 }
 
+/* FRAG-INTEGRATION-CAND-001: Acabamento visual mínimo para célula 1x1 fragmentada */
+.ProseMirror.document-editor-paginated td.document-fragmented-cell {
+  border-color: transparent !important;
+  position: relative;
+}
+
+.document-cell-fragment-frame {
+  position: absolute;
+  pointer-events: none;
+  user-select: none;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
 /* Impressão e PDF */
 @media print {
   @page { 
