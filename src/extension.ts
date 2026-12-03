@@ -1,6 +1,6 @@
 // src/pagination/extension.ts
 import { Extension } from '@tiptap/core';
-import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
 import { DecorationSet, EditorView } from '@tiptap/pm/view';
 import { PaginationController, PaginationDecorationBridge, PaginationPublicationResult } from './controller';
 import { PaginationOptions } from './types';
@@ -256,6 +256,163 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                     decorations(state) {
                         if (!state) return null;
                         return PaginationPluginKey.getState(state)?.decorations ?? null;
+                    },
+                    handleKeyDown(view, event) {
+                        const supportedKeys = ['ArrowLeft', 'ArrowRight', 'ArrowDown', 'ArrowUp', 'Home', 'End'];
+                        if (
+                            !supportedKeys.includes(event.key) ||
+                            event.altKey || event.ctrlKey || event.metaKey
+                        ) {
+                            return false;
+                        }
+                        const { state } = view;
+                        const { selection } = state;
+                        const decoSet = PaginationPluginKey.getState(state)?.decorations;
+                        if (!decoSet) return false;
+
+                        const $head = selection.$head;
+                        if (!$head.parent.isTextblock) return false;
+
+                        const pos = $head.pos;
+                        const blockStart = $head.start();
+                        const blockEnd = $head.end();
+                        const matches = decoSet.find(
+                            blockStart,
+                            blockEnd,
+                            (spec: any) => Array.isArray(spec?.reasons) && spec.reasons.includes('table_cell_intrapar_split')
+                        );
+                        if (!matches || matches.length === 0) return false;
+
+                        if (event.key === 'ArrowLeft') {
+                            if (!selection.empty && !event.shiftKey) {
+                                const spansSplit = matches.some(m => m.from >= selection.from && m.from <= selection.to);
+                                if (!spansSplit) return false;
+                                view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, selection.from)).scrollIntoView());
+                                return true;
+                            }
+                            const exactMatch = matches.find(m => m.from === pos);
+                            if (!exactMatch || pos <= blockStart) return false;
+                            const dest = pos - 1;
+                            const nextAnchor = event.shiftKey ? selection.anchor : dest;
+                            view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, nextAnchor, dest)).scrollIntoView());
+                            return true;
+                        }
+
+                        if (event.key === 'ArrowRight') {
+                            if (!selection.empty && !event.shiftKey) {
+                                const spansSplit = matches.some(m => m.from >= selection.from && m.from <= selection.to);
+                                if (!spansSplit) return false;
+                                view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, selection.to)).scrollIntoView());
+                                return true;
+                            }
+                            const matchForRight = matches.find(m => m.from === pos || m.from === pos + 1);
+                            if (!matchForRight || pos >= blockEnd) return false;
+                            const dest = pos + 1;
+                            const nextAnchor = event.shiftKey ? selection.anchor : dest;
+                            view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, nextAnchor, dest)).scrollIntoView());
+                            return true;
+                        }
+
+                        let curCoords: { top: number; bottom: number; left: number; right: number };
+                        try {
+                            curCoords = view.coordsAtPos(pos);
+                        } catch {
+                            return false;
+                        }
+
+                        if (event.key === 'Home') {
+                            const splitOnSameLine = matches
+                                .filter(m => m.from >= blockStart && m.from <= pos)
+                                .sort((a, b) => b.from - a.from)
+                                .find(m => {
+                                    try {
+                                        const c = view.coordsAtPos(m.from);
+                                        return Math.abs(c.top - curCoords.top) <= 4;
+                                    } catch {
+                                        return false;
+                                    }
+                                });
+                            if (!splitOnSameLine || pos === splitOnSameLine.from) return false;
+                            const dest = splitOnSameLine.from;
+                            const nextAnchor = event.shiftKey ? selection.anchor : dest;
+                            view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, nextAnchor, dest)).scrollIntoView());
+                            return true;
+                        }
+
+                        if (event.key === 'End') {
+                            const splitAfterOnLine = matches
+                                .filter(m => m.from > pos && m.from <= blockEnd)
+                                .sort((a, b) => a.from - b.from)
+                                .find(m => {
+                                    if (m.from - 1 < blockStart) return false;
+                                    try {
+                                        const cPrev = view.coordsAtPos(m.from - 1);
+                                        return Math.abs(cPrev.top - curCoords.top) <= 4;
+                                    } catch {
+                                        return false;
+                                    }
+                                });
+                            if (!splitAfterOnLine) return false;
+                            const dest = Math.max(blockStart, splitAfterOnLine.from - 1);
+                            if (pos === dest) return false;
+                            const nextAnchor = event.shiftKey ? selection.anchor : dest;
+                            view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, nextAnchor, dest)).scrollIntoView());
+                            return true;
+                        }
+
+                        if (event.key === 'ArrowDown') {
+                            const splitBelow = matches
+                                .filter(m => m.from > pos && m.from < blockEnd)
+                                .sort((a, b) => a.from - b.from)
+                                .find(m => {
+                                    if (m.from - 1 < blockStart) return false;
+                                    try {
+                                        const cPrev = view.coordsAtPos(m.from - 1);
+                                        return Math.abs(cPrev.top - curCoords.top) <= 4;
+                                    } catch {
+                                        return false;
+                                    }
+                                });
+                            if (!splitBelow) return false;
+                            try {
+                                const cNext = view.coordsAtPos(splitBelow.from);
+                                const hit = view.posAtCoords({ left: curCoords.left, top: (cNext.top + cNext.bottom) / 2 });
+                                const dest = (hit && hit.pos >= splitBelow.from && hit.pos <= blockEnd) ? hit.pos : splitBelow.from;
+                                const nextAnchor = event.shiftKey ? selection.anchor : dest;
+                                view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, nextAnchor, dest)).scrollIntoView());
+                                return true;
+                            } catch {
+                                return false;
+                            }
+                        }
+
+                        if (event.key === 'ArrowUp') {
+                            const splitAbove = matches
+                                .filter(m => m.from <= pos && m.from > blockStart)
+                                .sort((a, b) => b.from - a.from)
+                                .find(m => {
+                                    try {
+                                        const cSplit = view.coordsAtPos(m.from);
+                                        return Math.abs(cSplit.top - curCoords.top) <= 4;
+                                    } catch {
+                                        return false;
+                                    }
+                                });
+                            if (!splitAbove) return false;
+                            try {
+                                const prevPos = Math.max(blockStart, splitAbove.from - 1);
+                                const cPrev = view.coordsAtPos(prevPos);
+                                const hit = view.posAtCoords({ left: curCoords.left, top: (cPrev.top + cPrev.bottom) / 2 });
+                                const dest = (hit && hit.pos >= blockStart && hit.pos < splitAbove.from) ? hit.pos : prevPos;
+                                const nextAnchor = event.shiftKey ? selection.anchor : dest;
+                                view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, nextAnchor, dest)).scrollIntoView());
+                                return true;
+                            } catch {
+                                return false;
+                            }
+                        }
+
+                        return false;
                     }
                 }
             })

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <link rel="icon" href="data:," />
+  <title>E2E Stress Reproducible Consumer</title>
+  <link rel="stylesheet" href="/dist/document-editor.css" />
+  <link rel="stylesheet" href="/dist/presentation/presentation.css" />
+  <style>
+    body { margin: 0; padding: 16px; background: #f8fafc; font-family: Georgia, serif; }
+    #document { width: 816px; margin: 0 auto; }
+    .ProseMirror { font-family: Georgia, serif; font-size: 15px; line-height: 1.55; }
+    .ProseMirror p { margin: 0 0 12px 0; }
+    .ProseMirror table { border-collapse: collapse; width: 100%; table-layout: fixed; }
+    .ProseMirror td, .ProseMirror th { border: 1px solid #94a3b8; padding: 6px 8px; vertical-align: top; }
+    .ProseMirror td p, .ProseMirror th p { margin: 0; }
+  </style>
+</head>
+<body>
+  <div id="document"></div>
+  <script type="module">
+    import { Extension, Node } from '@tiptap/core';
+    import StarterKit from '@tiptap/starter-kit';
+    import { whenLayoutStable } from '/dist/pagination.es.js';
+    import { createDocumentEditor } from '/dist/compose/index.es.js';
+
+    const PageBreak = Node.create({
+      name: 'pageBreak',
+      group: 'block',
+      atom: true,
+      parseHTML: () => [{ tag: 'div[data-type="page-break"]' }],
+      renderHTML: () => ['div', { 'data-type': 'page-break', class: 'page-break' }],
+    });
+
+    const TableRolesExtension = Extension.create({
+      name: 'tableRoles',
+      extendNodeSchema(ext) {
+        if (ext.name === 'table') return { tableRole: 'table' };
+        if (ext.name === 'tableRow') return { tableRole: 'row' };
+        if (ext.name === 'tableCell') return { tableRole: 'cell' };
+        if (ext.name === 'tableHeader') return { tableRole: 'header_cell' };
+        return {};
+      },
+    });
+    const Table = Node.create({ name: 'table', group: 'block', content: 'tableRow+', parseHTML: () => [{ tag: 'table' }], renderHTML: () => ['table', ['tbody', 0]] });
+    const TableRow = Node.create({ name: 'tableRow', content: '(tableCell | tableHeader)+', parseHTML: () => [{ tag: 'tr' }], renderHTML: () => ['tr', 0] });
+    const TableCell = Node.create({
+      name: 'tableCell',
+      content: 'block+',
+      addAttributes: () => ({ colspan: { default: 1 }, rowspan: { default: 1 }, colwidth: { default: null }, align: { default: null } }),
+      parseHTML: () => [{ tag: 'td' }],
+      renderHTML: () => ['td', 0],
+    });
+    const TableHeader = Node.create({
+      name: 'tableHeader',
+      content: 'block+',
+      addAttributes: () => ({ colspan: { default: 1 }, rowspan: { default: 1 }, colwidth: { default: null }, align: { default: null } }),
+      parseHTML: () => [{ tag: 'th' }],
+      renderHTML: () => ['th', 0],
+    });
+
+    let latestSnapshot;
+    const instance = createDocumentEditor({
+      host: document.getElementById('document'),
+      extensions: [StarterKit, PageBreak, TableRolesExtension, Table, TableRow, TableHeader, TableCell],
+      content: '<p>Consumidor E2E reproduzível</p>',
+      layout: { page: { pageGap: 28 } },
+      renderHeader(_ctx, mp) { mp.textContent = 'Header'; mp.style.fontSize = '12px'; },
+      renderFooter(ctx, mp) { mp.textContent = `${ctx.pageIndex + 1} / ${ctx.totalPages}`; mp.style.fontSize = '12px'; },
+      onLayoutStable(snap) { latestSnapshot = snap; },
+    });
+
+    window.__stressLab = {
+      instance,
+      getSnapshot: () => latestSnapshot,
+      whenLayoutStable: () => whenLayoutStable(instance.editor),
+    };
+  </script>
+</body>
+</html>
+

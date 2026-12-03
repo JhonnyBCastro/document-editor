@@ -39,9 +39,12 @@ npm test
 npm run build
 ```
 
-`npm test` executa `test:unit`. `npm run build` encadeia os builds de Core, Presentation e Compose. O manifesto também fornece `test:types:public` e `test:compose:geometry`. O script histórico `test:e2e` é um fluxo separado.
+`npm test` executa `test:unit`. `npm run build` encadeia os builds de Core, Presentation e Compose. O manifesto também fornece:
 
-As instruções abaixo são propostas para uma execução futura autorizada, não comandos executados nesta análise documental:
+- `npm run test:types:public` — validação TypeScript da API pública em `tests/verify-public-consumption.ts`.
+- `npm run test:compose:geometry` — auditoria geométrica do Compose em Chromium headless (`tests/e2e/composition-geometry.spec.cjs`).
+- `npm run test:table:fragmentation` — bateria funcional em navegador sobre o build `dist/` cobrindo elegibilidade, contenção 2D integral das 4 arestas (`CP-01`), integridade documental/DOM de substituição, remoção e junção interbloco (`CP-02`), molduras B1, impressão/restauração e rollback (`tests/e2e/table-cell-fragmentation.spec.cjs`, porta efêmera por padrão ou `FRAG_PORT`).
+- `npm run test:e2e` — suíte reproduzível `PE-S`, `PE-M`, `PE-L`, edição+`Undo` e descarte em Chromium headless contra `tests/e2e/pagination-stress.html` consumindo `dist/` (requer `npm run build` prévio; utiliza servidor Vite local com porta efêmera por padrão, `E2E_PORT` opcional com tratamento explícito de `EADDRINUSE` ou `E2E_BASE_URL` externo). O confronto estrutural dos fixtures `PE-*` projeta o subconjunto suportado pelo schema padrão de teste (normalizando atributos proprietários externos ausentes do schema padrão e eventual parágrafo vazio terminal inserido após tabela/`pageBreak`), somado à igualdade exata JSON pré/pós-estabilização e pré/pós-`Undo`.
 
 ```sh
 npm run test:unit
@@ -49,7 +52,11 @@ node ./node_modules/typescript/bin/tsc --noEmit
 npm run build
 npm run test:types:public
 npm run test:compose:geometry
+npm run test:table:fragmentation
+npm run test:e2e
 ```
+
+> **Nota sobre `tsc --noEmit`:** permanece preservado sem alteração incidental o diagnóstico histórico `TS2454` relativo a `publicationResult` em `src/controller.ts`. O identificador nominal `0.1.0-rc.4` em `package.json` não representa release ou publicação npm.
 
 Execute somente com as dependências locais previamente disponíveis e identificadas. Se algum executável estiver ausente, interrompa e registre a preparação necessária; estes comandos não instruem instalação, atualização ou uso de `npx`/`npm exec` com download implícito. O caminho local `node_modules/typescript/bin/tsc` e seu arquivo de entrada `lib/tsc.js` foram conferidos por leitura nesta preparação documental, sem executar o compilador; sua disponibilidade não é presumida em outras máquinas.
 
@@ -65,11 +72,11 @@ As [instruções atuais da Demo](../examples/live-demo/NOTES.md) cobrem servidor
 
 Não confundir `freshLayoutRound` com `idempotent`. Os resultados negativos e violações devem ser lidos mesmo quando o checker termina com código zero. Veja [limitações](limitations.md).
 
-## E2E históricos
+## E2E reproduzível e scripts históricos
 
-O script `test:e2e` ainda aponta para `tests/e2e/pagination-stress.spec.cjs`. Não constitui um fluxo atual autônomo: os scripts históricos usam servidor na porta 8543, alguns dependem do antigo `vanilla-consumer` e incluem destinos de captura locais. Há verificações por diferença de comprimento JSON e tratamentos de erro que não constituem oráculo semântico completo.
+A partir da incorporação de `feat/table-cell-fragmentation`, `npm run test:e2e` (`tests/e2e/pagination-stress.spec.cjs`) executa de forma autônoma e reproduzível contra `tests/e2e/pagination-stress.html` consumindo `dist/`, validando igualdade estrutural profunda no schema padrão, `PE-S`, `PE-M`, `PE-L`, edição+`Undo` e descarte (preservando `E2E_BASE_URL` para eventual servidor externo compatível). Outros scripts legados em `tests/e2e/` (como `t60-bug.spec.cjs`, `uat001-selection.spec.cjs`, `uat003-diagnostic.spec.cjs` e `hybrid-pagination.spec.cjs`) permanecem apenas como referências históricas daquele diretório e ainda pressupõem porta `8543` ou consumidores legados.
 
-Não usar esses procedimentos como receita de inicialização da Demo atual nem presumir sua aprovação a partir da suíte unitária. A revisão dos runners é uma tarefa separada; não exige restaurar exemplos ou testes deliberadamente removidos.
+Não usar esses runners históricos como receita de inicialização da Demo atual nem presumir sua aprovação a partir da suíte unitária.
 
 ## Evidências já registradas
 
