@@ -146,6 +146,13 @@ Na promoção controlada e integração por squash da candidata homologada `R2-M
   - `npm run test:compose:geometry` *(gate local complementar em Puppeteer headless + Vite `:8556`, não integrante do workflow remoto de CI)*: Perfil A (`53/53`) e Perfil B (`38/38`) satisfeitos dentro da tolerância exclusiva de `1 CSS px`, preservando a ressalva de HTTP `404` de origem não determinada no harness.
 - **CI pré-merge e ausência de reexecução pós-merge:** o workflow `CI/verify` (Run `45883859646`, Job `140129590735`, evento `pull_request`) concluiu com `completed`/`success` sobre o commit sintético `1c72dfdd2a870cc164e5a74b587f7784b1efed67` (`tree 110e09c1...`). Não houve nova execução de CI após o merge em `7d6c06fe...` (`actions/runs` retornou `total_count: 0`): a identidade exata das árvores sustenta continuidade das evidências, não execução adicional dos gates. Permanecem preservados a indisponibilidade histórica do `test:e2e` e o caráter apenas nominal da versão `0.1.0-rc.4`.
 
+### Transporte integral delimitado (`feat/table-integral-transport`, base `af999880`)
+
+Transferência controlada da capacidade `IMPL-001` sobre a base canônica `af99988078a1f2536c80b85533b64f5fe23f902d` (`tree 168f3b9abfb954bd398dd7e9c0108c5b4b79aef6`), mantendo o lockfile e as dependências da biblioteca inalterados:
+
+- **Escopo transposto:** alteração localizada em `src/controller.ts` e adição da suíte unitária `tests/unit/table-integral-transport.spec.ts` (`2` casos unitários), acompanhadas das atualizações delimitadas em [limitações](limitations.md#transporte-integral-delimitado--tabelas-planas-1n-feattable-integral-transport) e nesta seção, preservando `0.1.0-rc.4` como identificador nominal sem publicação npm.
+- **Verificações e rastreabilidade:** na branch de transferência executam-se `npm run build`, `npm run test:types:public` e `npm run test:unit` (com `npx tsc --noEmit` mantendo exclusivamente o diagnóstico histórico `TS2454` de `publicationResult`), além de empacotamento para confronto com a distribuição aceita em `IMPL-001`. As evidências focais anteriores (`TI-01` a `TI-06`, `test:table:fragmentation`, `test:compose:geometry`, `test:e2e` e `PRACTICAL-002`) permanecem vinculadas por identidade exata de fonte e produto compilado, sem constituir certificação universal.
+
 ## Contribuições e documentação
 
 Preserve alterações preexistentes e identifique a base de cada mudança. Relate problema, arquivos alterados, verificações realmente executadas e limitações. Não descreva testes propostos como resultados nem converta observação manual em homologação geral. Os contratos operacionais antigos estão no [arquivo de governança](archive/README.md).
