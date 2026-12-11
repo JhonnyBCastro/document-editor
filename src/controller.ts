@@ -7,13 +7,27 @@ import {
     evaluateLinearPolicies,
     evaluateTablePolicies,
     checkProgressRule,
+    resolveBlockLinePosition,
     resolveTableStructuralPosition,
     findFirstTableCellPos,
     isAdmissibleTableRowBreakPos,
     findNextAdmissibleTableRowPos,
 } from './policies';
-import { createDecorationFromDecision } from './decorations';
+import { createDecorationFromDecision, createIntraparSpacerElement } from './decorations';
 import { calculatePageProjections } from './projection';
+import {
+    BreakIncorporationSpec,
+    CoordinatedCellSplit,
+    CoordinatedRowBoundaryRecord,
+    PlanningContext,
+} from './planning-context';
+import {
+    CoordinatedIntrarowOutcome,
+    IntraparCellOutcome,
+    TabularAdapter,
+    TabularBreakPlan,
+    TabularCoordinator,
+} from './tabular-coordinator';
 
 export type PaginationPublicationResult =
     | { status: 'installed' }
@@ -57,13 +71,6 @@ const MAX_INTRAPAR_BREAKS_PER_CELL = 2;
  * Marks tipográficos com efeito métrico/estrutural (bold, italic, code, link, etc.) permanecem excluídos.
  */
 const ADMITTED_VISUAL_TEXT_MARKS = new Set(['underline', 'strike']);
-
-type IntraparBreakRecord = {
-    pos: number;
-    targetNeutralY: number;
-    spaceLeft: number;
-    disp: number;
-};
 
 type CachedCellBorder = {
     topWidth: number;
@@ -240,6 +247,7 @@ export class PaginationController {
     private readonly visualMode: PaginationVisualMode;
     private cellOriginalBorderCache = new WeakMap<HTMLElement, CachedCellBorder>();
     private prevFragmentedCellSignature: string = '';
+    private readonly tabularCoordinator = new TabularCoordinator();
 
     constructor(view: EditorView, layout: LayoutConfig, onLayoutStable?: (snapshot: LayoutSnapshot) => void, manualBreakNodeName: string = 'pageBreak', visualMode: PaginationVisualMode = 'composed', decorationBridge?: PaginationDecorationBridge) {
         if (visualMode !== 'composed') {
@@ -717,8 +725,8 @@ export class PaginationController {
             console.error("PaginationController: startY não-finito. Abortando rodada de layout.");
             return;
         }
-        let targetNeutralY = startY + usableHeight; // T_1 = A + U
-        if (!Number.isFinite(targetNeutralY)) {
+        const initialTargetNeutralY = startY + usableHeight; // T_1 = A + U
+        if (!Number.isFinite(initialTargetNeutralY)) {
             console.error("PaginationController: T_1 não-finito. Abortando rodada de layout.");
             return;
         }
@@ -742,33 +750,35 @@ export class PaginationController {
             }
         }
 
-        // Acumulador usando a lista validada
-        const getCumulativeDisplacement = (atPos: number): number => {
-            let total = 0;
-            for (let i = 0; i < currentStructural.length; i++) {
-                const d = currentStructural[i];
-                if (d.from >= atPos) break;
+        const ctx = new PlanningContext({
+            installedStructural: currentStructural,
+            docSize,
+            startY,
+            usableHeight,
+            totalGapSize,
+            initialTargetNeutralY,
+        });
 
-                const disp = d.spec.effectiveDisplacement;
-                const nextTotal = total + disp;
-                if (!Number.isFinite(nextTotal)) {
-                    throw new PaginationCorruptedSpecError(d.from, `Estouro numérico no somatório cumulativo em pos=${atPos}.`);
-                }
-                total = nextTotal;
+        // Acumulador usando a lista validada de decorações já instaladas no DOM
+        const getCumulativeDisplacement = (atPos: number): number => {
+            const total = ctx.getInstalledDisplacementBefore(atPos);
+            if (!Number.isFinite(total)) {
+                throw new PaginationCorruptedSpecError(atPos, `Estouro numérico no somatório cumulativo em pos=${atPos}.`);
             }
             return total;
         };
 
-        const breaks: BreakDecision[] = [];
+        const breaks = ctx.breaks;
         const diagnostics: LayoutDiagnostic[] = [];
         const visualLinesCache = new Map<HTMLElement, DOMRect[]>();
-        const tableEntryTargets = new Map<number, number>();
-        const intraparTableBreakMeta = new Map<number, { tableEnd: number; breaks: IntraparBreakRecord[] }>();
 
         const manualBreaks: number[] = [];
+        let docHasTables = false;
         this.view.state.doc.descendants((node, p) => {
             if (node.type.name === this.manualBreakNodeName) {
                 manualBreaks.push(p);
+            } else if (node.type.name === 'table') {
+                docHasTables = true;
             }
         });
         let nextManualIdx = 0;
@@ -777,19 +787,164 @@ export class PaginationController {
         let failsafe = 0;
         let blockedRegionStart = -1;
         let blockedRegionEnd = -1;
-        const blockedRegions: Array<{ start: number; end: number; targetNeutralY: number; lastBreakPos: number }> = [];
-        const getBlockedScanFloor = (target: number, lastBreak: number): number => {
-            let floor = lastBreak;
-            for (let i = 0; i < blockedRegions.length; i++) {
-                const r = blockedRegions[i];
-                if (Math.abs(r.targetNeutralY - target) < 0.01 && r.lastBreakPos === lastBreak && r.end > floor) {
-                    floor = r.end;
-                }
-            }
-            return floor;
-        };
         let inDegenerateRegion = false;
+        let nextManualPos = Infinity;
+        let manualNodeSize = 2;
+        let atPendingManual = false;
         const iterationBudget = this.getIterationBudget(docSize);
+
+        const guardManualStep = (target: number): number => {
+            if (nextManualPos !== Infinity && pos < nextManualPos && target >= nextManualPos) {
+                return Math.min(docSize, nextManualPos);
+            }
+            return target;
+        };
+
+        const advanceSafelyWithoutSkippingManual = (fromPos: number, stride = SCAN_STRIDE): number => {
+            const safeFrom = Math.max(pos, fromPos);
+            if (nextManualPos !== Infinity && pos < nextManualPos && safeFrom >= nextManualPos) {
+                return Math.min(docSize, nextManualPos);
+            }
+            const target = Math.min(docSize, Math.max(pos + 1, safeFrom + stride));
+            return guardManualStep(target);
+        };
+
+        const emitManualBreakAtNeutralY = (manualNeutralY: number, forceAdvanceOnStale: boolean): 'emitted' | 'stale' | 'fatal' => {
+            const difference = ctx.targetNeutralY - manualNeutralY;
+            if (!Number.isFinite(difference)) {
+                console.error(`PaginationController: diferença T-n não-finita em quebra manual (pos=${nextManualPos}). Abortando rodada.`);
+                return 'fatal';
+            }
+            const spaceLeft = Math.max(0, difference);
+            const effectiveDisplacement = totalGapSize + spaceLeft;
+            const intermediate = ctx.targetNeutralY + usableHeight;
+            const nextTarget = intermediate - spaceLeft;
+
+            if (!Number.isFinite(spaceLeft) || !Number.isFinite(effectiveDisplacement) || !Number.isFinite(intermediate) || !Number.isFinite(nextTarget)) {
+                console.error(`PaginationController: derivação não-finita em quebra manual (pos=${nextManualPos}). Abortando rodada.`);
+                return 'fatal';
+            }
+
+            const decision: BreakDecision = {
+                status: 'accepted',
+                origin: 'manual',
+                pos: nextManualPos + manualNodeSize,
+                effectiveDisplacement,
+                reasons: ['manual_page_break'],
+                renderer: 'manual-spacer'
+            };
+
+            validatePolicyDecision(decision, docSize);
+            const { isStale } = checkProgressRule(decision, breaks);
+            if (!isStale) {
+                ctx.incorporateManualBreak(decision, nextTarget);
+                pos = decision.pos;
+                nextManualIdx++;
+                return 'emitted';
+            }
+            if (forceAdvanceOnStale) {
+                pos = Math.max(pos + 1, nextManualPos + manualNodeSize);
+                nextManualIdx++;
+            }
+            return 'stale';
+        };
+
+        const emitPendingManualBreakInDegenerateRegion = (diagPos: number, emitDiagnostic: boolean): 'emitted' | 'stale' | 'fatal' => {
+            if (emitDiagnostic && !inDegenerateRegion) {
+                inDegenerateRegion = true;
+                diagnostics.push({
+                    code: LAYOUT_DEGENERATE_COORDS_CODE,
+                    pos: diagPos,
+                    message: `Coordenadas degeneradas {0,0,0,0} em quebra manual (pos=${nextManualPos}). Quebra manual preservada com fallback neutro sem inventar spaceLeft.`
+                });
+            }
+            const effectiveDisplacement = totalGapSize;
+            const nextTarget = ctx.targetNeutralY + usableHeight;
+            if (!Number.isFinite(effectiveDisplacement) || !Number.isFinite(nextTarget)) {
+                console.error(`PaginationController: derivação não-finita em quebra manual degenerada (pos=${nextManualPos}). Abortando rodada.`);
+                return 'fatal';
+            }
+            const decision: BreakDecision = {
+                status: 'accepted',
+                origin: 'manual',
+                pos: nextManualPos + manualNodeSize,
+                effectiveDisplacement,
+                reasons: ['manual_page_break'],
+                renderer: 'manual-spacer'
+            };
+            validatePolicyDecision(decision, docSize);
+            const { isStale } = checkProgressRule(decision, breaks);
+            if (!isStale) {
+                ctx.incorporateManualBreak(decision, nextTarget);
+                pos = decision.pos;
+                nextManualIdx++;
+                return 'emitted';
+            }
+            pos = Math.max(pos + 1, nextManualPos + manualNodeSize);
+            nextManualIdx++;
+            return 'stale';
+        };
+
+        const handleManualPreemption = (
+            preemptNeutralY: number,
+            isAtPendingManual: boolean,
+            blockStart?: number,
+            blockEnd?: number
+        ): 'continue' | 'fatal' => {
+            if (blockStart !== undefined && blockEnd !== undefined) {
+                blockedRegionStart = blockStart;
+                blockedRegionEnd = blockEnd;
+            }
+            if (isAtPendingManual) {
+                const manualResult = emitManualBreakAtNeutralY(preemptNeutralY, true);
+                return manualResult === 'fatal' ? 'fatal' : 'continue';
+            }
+            if (pos < nextManualPos) {
+                pos = Math.min(docSize, nextManualPos);
+                return 'continue';
+            }
+            const manualResult = emitPendingManualBreakInDegenerateRegion(nextManualPos, false);
+            return manualResult === 'fatal' ? 'fatal' : 'continue';
+        };
+
+        const tabularAdapter: TabularAdapter = {
+            doc: this.view.state.doc,
+            docSize,
+            admittedMarks: ADMITTED_VISUAL_TEXT_MARKS,
+            isEligibleFlatSingleCellTable: (c) => this.isEligibleFlatSingleCellTable(c),
+            isEligibleFlatSingleRowMultiCellTable: (c, marks) => this.isEligibleFlatSingleRowMultiCellTable(c, marks),
+            resolveIntegralTableTransport: (c) =>
+                this.resolveIntegralTableTransport(c, ctx.targetNeutralY, ctx.getLastBreakPos(), usableHeight, getCumulativeDisplacement),
+            resolveCoordinatedIntrarowBreak: (c, existingRowIntrapars) =>
+                this.resolveCoordinatedIntrarowBreak(
+                    c,
+                    ctx.targetNeutralY,
+                    ctx.getLastBreakPos(),
+                    usableHeight,
+                    totalGapSize,
+                    existingRowIntrapars,
+                    ctx.intrarowTableMeta.get(c.tablePos!),
+                    getCumulativeDisplacement
+                ),
+            resolveIntraparCellBreak: (c, existingCellIntrapars) =>
+                this.resolveIntraparCellBreak(
+                    c,
+                    ctx.installedStructural,
+                    ctx.targetNeutralY,
+                    ctx.getLastBreakPos(),
+                    usableHeight,
+                    existingCellIntrapars,
+                    getCumulativeDisplacement
+                ),
+            findNextAdmissibleTableRowPos: (tPos, tNode, minPos) =>
+                findNextAdmissibleTableRowPos(this.view.state.doc, tPos, tNode, minPos),
+            findFirstTableCellPos: (rPos, rNode) =>
+                findFirstTableCellPos(this.view.state.doc, rPos, rNode),
+            isAdmissibleTableRowBreakPos: (p) =>
+                isAdmissibleTableRowBreakPos(this.view.state.doc, p),
+            evaluateBaseTablePolicy: (c) => evaluateTablePolicies(c, this.view, this.layout),
+            validatePolicyDecision: (d) => validatePolicyDecision(d, docSize),
+        };
 
         while (pos < docSize && failsafe < iterationBudget) {
             failsafe++;
@@ -804,108 +959,13 @@ export class PaginationController {
                     break;
                 }
             }
-            const nextManualPos = nextManualIdx < manualBreaks.length ? manualBreaks[nextManualIdx] : Infinity;
+            nextManualPos = nextManualIdx < manualBreaks.length ? manualBreaks[nextManualIdx] : Infinity;
             const manualNode = nextManualPos !== Infinity ? this.view.state.doc.nodeAt(nextManualPos) : null;
-            const manualNodeSize = manualNode ? manualNode.nodeSize : 2;
-
-            const guardManualStep = (target: number): number => {
-                if (nextManualPos !== Infinity && pos < nextManualPos && target >= nextManualPos) {
-                    return Math.min(docSize, nextManualPos);
-                }
-                return target;
-            };
-
-            const advanceSafelyWithoutSkippingManual = (fromPos: number, stride = SCAN_STRIDE): number => {
-                const safeFrom = Math.max(pos, fromPos);
-                if (nextManualPos !== Infinity && pos < nextManualPos && safeFrom >= nextManualPos) {
-                    return Math.min(docSize, nextManualPos);
-                }
-                const target = Math.min(docSize, Math.max(pos + 1, safeFrom + stride));
-                return guardManualStep(target);
-            };
-
-            const atPendingManual =
+            manualNodeSize = manualNode ? manualNode.nodeSize : 2;
+            atPendingManual =
                 nextManualPos !== Infinity &&
                 pos >= nextManualPos &&
                 pos < nextManualPos + manualNodeSize;
-
-            const emitManualBreakAtNeutralY = (manualNeutralY: number, forceAdvanceOnStale: boolean): 'emitted' | 'stale' | 'fatal' => {
-                const difference = targetNeutralY - manualNeutralY;
-                if (!Number.isFinite(difference)) {
-                    console.error(`PaginationController: diferença T-n não-finita em quebra manual (pos=${nextManualPos}). Abortando rodada.`);
-                    return 'fatal';
-                }
-                const spaceLeft = Math.max(0, difference);
-                const effectiveDisplacement = totalGapSize + spaceLeft;
-                const intermediate = targetNeutralY + usableHeight;
-                const nextTarget = intermediate - spaceLeft;
-
-                if (!Number.isFinite(spaceLeft) || !Number.isFinite(effectiveDisplacement) || !Number.isFinite(intermediate) || !Number.isFinite(nextTarget)) {
-                    console.error(`PaginationController: derivação não-finita em quebra manual (pos=${nextManualPos}). Abortando rodada.`);
-                    return 'fatal';
-                }
-
-                const decision: BreakDecision = {
-                    status: 'accepted',
-                    origin: 'manual',
-                    pos: nextManualPos + manualNodeSize,
-                    effectiveDisplacement,
-                    reasons: ['manual_page_break'],
-                    renderer: 'manual-spacer'
-                };
-
-                validatePolicyDecision(decision, docSize);
-                const { isStale } = checkProgressRule(decision, breaks);
-                if (!isStale) {
-                    breaks.push(decision);
-                    targetNeutralY = nextTarget;
-                    pos = decision.pos;
-                    nextManualIdx++;
-                    return 'emitted';
-                }
-                if (forceAdvanceOnStale) {
-                    pos = Math.max(pos + 1, nextManualPos + manualNodeSize);
-                    nextManualIdx++;
-                }
-                return 'stale';
-            };
-
-            const emitPendingManualBreakInDegenerateRegion = (diagPos: number, emitDiagnostic: boolean): 'emitted' | 'stale' | 'fatal' => {
-                if (emitDiagnostic && !inDegenerateRegion) {
-                    inDegenerateRegion = true;
-                    diagnostics.push({
-                        code: LAYOUT_DEGENERATE_COORDS_CODE,
-                        pos: diagPos,
-                        message: `Coordenadas degeneradas {0,0,0,0} em quebra manual (pos=${nextManualPos}). Quebra manual preservada com fallback neutro sem inventar spaceLeft.`
-                    });
-                }
-                const effectiveDisplacement = totalGapSize;
-                const nextTarget = targetNeutralY + usableHeight;
-                if (!Number.isFinite(effectiveDisplacement) || !Number.isFinite(nextTarget)) {
-                    console.error(`PaginationController: derivação não-finita em quebra manual degenerada (pos=${nextManualPos}). Abortando rodada.`);
-                    return 'fatal';
-                }
-                const decision: BreakDecision = {
-                    status: 'accepted',
-                    origin: 'manual',
-                    pos: nextManualPos + manualNodeSize,
-                    effectiveDisplacement,
-                    reasons: ['manual_page_break'],
-                    renderer: 'manual-spacer'
-                };
-                validatePolicyDecision(decision, docSize);
-                const { isStale } = checkProgressRule(decision, breaks);
-                if (!isStale) {
-                    breaks.push(decision);
-                    targetNeutralY = nextTarget;
-                    pos = decision.pos;
-                    nextManualIdx++;
-                    return 'emitted';
-                }
-                pos = Math.max(pos + 1, nextManualPos + manualNodeSize);
-                nextManualIdx++;
-                return 'stale';
-            };
 
             if (pos >= blockedRegionStart && pos <= blockedRegionEnd && blockedRegionEnd !== -1) {
                 if (atPendingManual) {
@@ -1029,112 +1089,129 @@ export class PaginationController {
             }
 
             // Check if we hit the manual break
-            if (atPendingManual && neutralY <= targetNeutralY) {
+            if (atPendingManual && neutralY <= ctx.targetNeutralY) {
                 const manualResult = emitManualBreakAtNeutralY(neutralY, false);
                 if (manualResult === 'fatal') return;
                 if (manualResult === 'emitted') continue;
             }
 
-            if (neutralY > targetNeutralY) {
-                const currentLastBreakPos = breaks.length > 0 ? breaks[breaks.length - 1].pos : 0;
-                const scanMinFloor = getBlockedScanFloor(targetNeutralY, currentLastBreakPos);
-                let exactPos = coordsPos;
-                let exactNeutralY = neutralY;
-                while (exactPos > scanMinFloor) {
-                    try {
-                        const exactCoords = this.view.coordsAtPos(exactPos) as CoordsRectLike;
-                        if (typeof exactCoords.top !== 'number' || !Number.isFinite(exactCoords.top)) {
-                            console.error(`PaginationController: exactCoords.top não-finito em exactPos=${exactPos}. Abortando.`);
-                            return;
-                        }
-                        if (isDegenerateZeroRect(exactCoords)) {
-                            exactPos--;
-                            continue;
-                        }
-                        const exactDisp = getCumulativeDisplacement(exactPos);
-                        exactNeutralY = exactCoords.top - exactDisp;
-                        if (!Number.isFinite(exactNeutralY)) {
-                            console.error(`PaginationController: exactNeutralY não-finito em exactPos=${exactPos}. Abortando.`);
-                            return;
-                        }
-                        if (exactNeutralY <= targetNeutralY) break;
-                        exactPos--;
-                    } catch (e: any) {
-                        if (e instanceof PaginationCorruptedSpecError) {
-                            throw e; // Erro de integridade atravessa o catch sem ser disfarçado de coordenada
-                        }
-                        exactPos--;
-                    }
-                }
+            const tableExitClosingPos = (docHasTables && neutralY <= ctx.targetNeutralY)
+                ? this.findTableClosingOverflowOnStep(
+                      ctx,
+                      Math.min(docSize, Math.max(pos, coordsPos)),
+                      advanceSafelyWithoutSkippingManual(pos, SCAN_STRIDE),
+                      nextManualPos,
+                      usableHeight,
+                      getCumulativeDisplacement
+                  )
+                : null;
 
-                // RET-01.3: When backward scan reaches scanMinFloor, explicitly measure scanMinFloor
-                // (or the first non-degenerate position in [scanMinFloor, coordsPos]) so exactNeutralY
-                // corresponds to exactPos rather than holding a stale coordinate from scanMinFloor + 1.
-                if (exactPos <= scanMinFloor) {
-                    let floorProbePos = Math.max(0, scanMinFloor);
-                    let floorMeasured = false;
-                    while (floorProbePos <= coordsPos) {
+            if (neutralY > ctx.targetNeutralY || tableExitClosingPos !== null) {
+                const currentLastBreakPos = ctx.getLastBreakPos();
+                let resolvedExactPos = tableExitClosingPos ?? coordsPos;
+                if (tableExitClosingPos === null) {
+                    const scanMinFloor = ctx.getBlockedScanFloor(ctx.targetNeutralY, currentLastBreakPos);
+                    let exactPos = coordsPos;
+                    let exactNeutralY = neutralY;
+                    while (exactPos > scanMinFloor) {
                         try {
-                            const floorCoords = this.view.coordsAtPos(floorProbePos) as CoordsRectLike;
-                            if (typeof floorCoords.top !== 'number' || !Number.isFinite(floorCoords.top)) {
-                                console.error(`PaginationController: floorCoords.top não-finito em floorProbePos=${floorProbePos}. Abortando.`);
+                            const exactCoords = this.view.coordsAtPos(exactPos) as CoordsRectLike;
+                            if (typeof exactCoords.top !== 'number' || !Number.isFinite(exactCoords.top)) {
+                                console.error(`PaginationController: exactCoords.top não-finito em exactPos=${exactPos}. Abortando.`);
                                 return;
                             }
-                            if (isDegenerateZeroRect(floorCoords)) {
-                                floorProbePos++;
+                            if (isDegenerateZeroRect(exactCoords)) {
+                                exactPos--;
                                 continue;
                             }
-                            const floorDisp = getCumulativeDisplacement(floorProbePos);
-                            const floorNeutralY = floorCoords.top - floorDisp;
-                            if (!Number.isFinite(floorNeutralY)) {
-                                console.error(`PaginationController: floorNeutralY não-finito em floorProbePos=${floorProbePos}. Abortando.`);
+                            const exactDisp = getCumulativeDisplacement(exactPos);
+                            exactNeutralY = exactCoords.top - exactDisp;
+                            if (!Number.isFinite(exactNeutralY)) {
+                                console.error(`PaginationController: exactNeutralY não-finito em exactPos=${exactPos}. Abortando.`);
                                 return;
                             }
-                            exactPos = floorProbePos;
-                            exactNeutralY = floorNeutralY;
-                            floorMeasured = true;
-                            break;
+                            if (exactNeutralY <= ctx.targetNeutralY) break;
+                            exactPos--;
                         } catch (e: any) {
                             if (e instanceof PaginationCorruptedSpecError) {
-                                throw e;
+                                throw e; // Erro de integridade atravessa o catch sem ser disfarçado de coordenada
                             }
-                            floorProbePos++;
+                            exactPos--;
                         }
                     }
-                    if (!floorMeasured) {
-                        const unavailablePos = Math.max(0, scanMinFloor);
-                        diagnostics.push({
-                            code: LAYOUT_DEGENERATE_COORDS_CODE,
-                            pos: unavailablePos,
-                            message: `Coordenadas degeneradas ou indisponíveis no intervalo do piso [${unavailablePos}, ${coordsPos}]. Decisão ignorada sem reutilizar coordenada residual.`
-                        });
-                        if (atPendingManual) {
-                            const manualResult = emitPendingManualBreakInDegenerateRegion(unavailablePos, false);
-                            if (manualResult === 'fatal') return;
+
+                    // RET-01.3: When backward scan reaches scanMinFloor, explicitly measure scanMinFloor
+                    // (or the first non-degenerate position in [scanMinFloor, coordsPos]) so exactNeutralY
+                    // corresponds to exactPos rather than holding a stale coordinate from scanMinFloor + 1.
+                    if (exactPos <= scanMinFloor) {
+                        let floorProbePos = Math.max(0, scanMinFloor);
+                        let floorMeasured = false;
+                        while (floorProbePos <= coordsPos) {
+                            try {
+                                const floorCoords = this.view.coordsAtPos(floorProbePos) as CoordsRectLike;
+                                if (typeof floorCoords.top !== 'number' || !Number.isFinite(floorCoords.top)) {
+                                    console.error(`PaginationController: floorCoords.top não-finito em floorProbePos=${floorProbePos}. Abortando.`);
+                                    return;
+                                }
+                                if (isDegenerateZeroRect(floorCoords)) {
+                                    floorProbePos++;
+                                    continue;
+                                }
+                                const floorDisp = getCumulativeDisplacement(floorProbePos);
+                                const floorNeutralY = floorCoords.top - floorDisp;
+                                if (!Number.isFinite(floorNeutralY)) {
+                                    console.error(`PaginationController: floorNeutralY não-finito em floorProbePos=${floorProbePos}. Abortando.`);
+                                    return;
+                                }
+                                exactPos = floorProbePos;
+                                exactNeutralY = floorNeutralY;
+                                floorMeasured = true;
+                                break;
+                            } catch (e: any) {
+                                if (e instanceof PaginationCorruptedSpecError) {
+                                    throw e;
+                                }
+                                floorProbePos++;
+                            }
+                        }
+                        if (!floorMeasured) {
+                            const unavailablePos = Math.max(0, scanMinFloor);
+                            diagnostics.push({
+                                code: LAYOUT_DEGENERATE_COORDS_CODE,
+                                pos: unavailablePos,
+                                message: `Coordenadas degeneradas ou indisponíveis no intervalo do piso [${unavailablePos}, ${coordsPos}]. Decisão ignorada sem reutilizar coordenada residual.`
+                            });
+                            if (atPendingManual) {
+                                const manualResult = emitPendingManualBreakInDegenerateRegion(unavailablePos, false);
+                                if (manualResult === 'fatal') return;
+                                continue;
+                            }
+                            pos = advanceSafelyWithoutSkippingManual(Math.max(pos, coordsPos, unavailablePos), SCAN_STRIDE);
                             continue;
                         }
-                        pos = advanceSafelyWithoutSkippingManual(Math.max(pos, coordsPos, unavailablePos), SCAN_STRIDE);
-                        continue;
                     }
-                }
 
-                // RET-01.1 / RET-01.2: Never inject virtual capacity (targetNeutralY += usableHeight)
-                // without a corresponding accepted break, displacement, and projected sheet.
-                // If the scan stopped at an already-blocked region floor whose measured boundary
-                // already exceeds targetNeutralY, resolve against the first admissible post-block
-                // position under the real current targetNeutralY (or emit explicit partial closure if terminal).
-                let resolvedExactPos = exactPos;
-                if (
-                    scanMinFloor > currentLastBreakPos &&
-                    exactPos <= scanMinFloor &&
-                    exactNeutralY > targetNeutralY &&
-                    !atPendingManual
-                ) {
-                    if (scanMinFloor >= docSize) {
-                        pos = docSize;
-                        continue;
+                    // RET-01.1 / RET-01.2: Never inject virtual capacity (targetNeutralY += usableHeight)
+                    // without a corresponding accepted break, displacement, and projected sheet.
+                    // Preserva teto manual imediato após região bloqueada.
+                    resolvedExactPos = exactPos;
+                    if (
+                        scanMinFloor > currentLastBreakPos &&
+                        exactPos <= scanMinFloor &&
+                        exactNeutralY > ctx.targetNeutralY &&
+                        !atPendingManual
+                    ) {
+                        if (scanMinFloor >= docSize) {
+                            pos = docSize;
+                            continue;
+                        }
+                        const floorAdvance = Math.min(docSize, scanMinFloor + 1);
+                        if (nextManualPos !== Infinity && floorAdvance >= nextManualPos) {
+                            pos = Math.min(docSize, nextManualPos);
+                            continue;
+                        }
+                        resolvedExactPos = floorAdvance;
                     }
-                    resolvedExactPos = Math.min(docSize, scanMinFloor + 1);
                 }
 
                 let exactRes = this.view.state.doc.resolve(resolvedExactPos);
@@ -1154,26 +1231,16 @@ export class PaginationController {
                     const boundary = resolveTableStructuralPosition(this.view.state.doc, tablePos, tableNode, resolvedExactPos);
 
                     if (boundary.kind === 'table_closing') {
-                        const closingFirstCell = findFirstTableCellPos(this.view.state.doc, tablePos, tableNode);
-                        const closingMultiCellCandidate: BreakCandidate = {
-                            kind: 'table',
-                            exactPos: closingFirstCell ?? resolvedExactPos,
-                            naturalPos: resolvedExactPos,
-                            targetNeutralY,
-                            tableNode,
+                        candidate = this.resolveOverflowingTableClosingCandidate(
+                            ctx,
                             tablePos,
-                            map: TableMap.get(tableNode),
-                            dom: this.view.nodeDOM(tablePos) as HTMLElement,
-                            lastBreakPos: currentLastBreakPos
-                        };
-                        const closingBox =
-                            tablePos > currentLastBreakPos &&
-                            this.isEligibleFlatSingleRowMultiCellTable(closingMultiCellCandidate)
-                                ? this.measureTableUnitBox(tablePos, targetNeutralY, usableHeight, getCumulativeDisplacement)
-                                : null;
-                        if (closingBox && closingBox.tableBottomNeutral > targetNeutralY + 0.5) {
-                            candidate = closingMultiCellCandidate;
-                        } else {
+                            tableNode,
+                            resolvedExactPos,
+                            currentLastBreakPos,
+                            usableHeight,
+                            getCumulativeDisplacement
+                        );
+                        if (!candidate) {
                             // TB-C01.2: Table itself fit at/before targetNeutralY; overflow belongs to post-table content.
                             if (boundary.tableEnd >= docSize) {
                                 pos = advanceSafelyWithoutSkippingManual(Math.max(pos, coordsPos), SCAN_STRIDE);
@@ -1204,7 +1271,7 @@ export class PaginationController {
                                         ? nextBoundary.cellPos
                                         : (firstCellPos ?? postInnerPos);
                                     candidate = {
-                                        kind: 'table', exactPos: nextExact, naturalPos: nextExact, targetNeutralY,
+                                        kind: 'table', exactPos: nextExact, naturalPos: nextExact, targetNeutralY: ctx.targetNeutralY,
                                         tableNode: nextTableNode, tablePos: nextTablePos, map: nextMap,
                                         dom: this.view.nodeDOM(nextTablePos) as HTMLElement,
                                         lastBreakPos: currentLastBreakPos
@@ -1219,7 +1286,7 @@ export class PaginationController {
                     } else if (boundary.kind === 'row_boundary') {
                         const map = TableMap.get(tableNode);
                         candidate = {
-                            kind: 'table', exactPos: boundary.cellPos, naturalPos: resolvedExactPos, targetNeutralY,
+                            kind: 'table', exactPos: boundary.cellPos, naturalPos: resolvedExactPos, targetNeutralY: ctx.targetNeutralY,
                             tableNode, tablePos, map,
                             dom: this.view.nodeDOM(tablePos) as HTMLElement,
                             lastBreakPos: currentLastBreakPos
@@ -1231,7 +1298,7 @@ export class PaginationController {
                     } else {
                         const map = TableMap.get(tableNode);
                         candidate = {
-                            kind: 'table', exactPos: resolvedExactPos, naturalPos: resolvedExactPos, targetNeutralY,
+                            kind: 'table', exactPos: resolvedExactPos, naturalPos: resolvedExactPos, targetNeutralY: ctx.targetNeutralY,
                             tableNode, tablePos, map,
                             dom: this.view.nodeDOM(tablePos) as HTMLElement,
                             lastBreakPos: currentLastBreakPos
@@ -1369,14 +1436,36 @@ export class PaginationController {
                                 exactPosForLinear < candidateBlockEnd &&
                                 this.view.state.doc.textBetween(exactPosForLinear, exactPosForLinear + 1) === '\n' &&
                                 (exactPosForLinear === blockStart || this.view.state.doc.textBetween(exactPosForLinear - 1, exactPosForLinear) === '\n') &&
-                                exactNeutralBottom > targetNeutralY;
+                                exactNeutralBottom > ctx.targetNeutralY;
                             if (exactAtEmptyNewline) {
                                 lines = [];
-                            } else if (lineNeutralBottom > targetNeutralY) {
+                            } else if (lineNeutralBottom > ctx.targetNeutralY) {
+                                let minAllowedK = 0;
+                                if (blockStart <= currentLastBreakPos) {
+                                    const guardCand: BreakCandidate = {
+                                        kind: 'linear',
+                                        exactPos: exactPosForLinear,
+                                        naturalPos: exactPosForLinear,
+                                        targetNeutralY: ctx.targetNeutralY,
+                                        isParagraph,
+                                        blockStart,
+                                        blockEnd: candidateBlockEnd,
+                                        dom: dom || undefined,
+                                        lines,
+                                    };
+                                    while (minAllowedK < lines.length) {
+                                        const lp = resolveBlockLinePosition(guardCand, minAllowedK, this.view);
+                                        if (lp !== null && lp > currentLastBreakPos) break;
+                                        minAllowedK++;
+                                    }
+                                    if (K < minAllowedK && minAllowedK < lines.length) {
+                                        K = minAllowedK;
+                                    }
+                                }
                                 while (
-                                    K > 0 &&
+                                    K > minAllowedK &&
                                     (lines[K].top - lines[K - 1].bottom) <= totalGapSize * 0.5 &&
-                                    (lines[K - 1].bottom - exactDisp) > targetNeutralY
+                                    (lines[K - 1].bottom - exactDisp) > ctx.targetNeutralY
                                 ) {
                                     K--;
                                 }
@@ -1387,7 +1476,7 @@ export class PaginationController {
                     }
 
                     candidate = {
-                        kind: 'linear', exactPos: exactPosForLinear, naturalPos: exactPosForLinear, targetNeutralY,
+                        kind: 'linear', exactPos: exactPosForLinear, naturalPos: exactPosForLinear, targetNeutralY: ctx.targetNeutralY,
                         isParagraph, blockStart, blockEnd: candidateBlockEnd,
                         dom: dom || undefined, lines, naturalLineIndex: K, hasHeadingBefore, headingPos, headingNode,
                         lastBreakPos: currentLastBreakPos
@@ -1410,229 +1499,84 @@ export class PaginationController {
                 // antes de join ou normalização, inclusive no diagnóstico blocked
                 validatePolicyDecision(decision, docSize);
 
-                let pendingIntraparTablePos: number | null = null;
-                let pendingTransportTablePos: number | null = null;
-
-                if (decision.status === 'blocked') {
-                    let resolvedIntrapar = false;
-                    let overrideDiagMessage: string | null = null;
-                    let effectiveLastBreakPos = currentLastBreakPos;
-
-                    if (
-                        candidate.kind === 'table' &&
-                        decision.code === 'ROWSPAN_GROUP_EXCEEDS_PAGE' &&
-                        candidate.tablePos !== undefined &&
-                        candidate.tableNode &&
-                        this.isEligibleFlatSingleCellTable(candidate)
-                    ) {
-                        const tableStart = candidate.tablePos;
-                        const tableEnd = tableStart + candidate.tableNode.nodeSize;
-                        const existingCellIntrapars = breaks.filter(
-                            b => b.pos > tableStart && b.pos < tableEnd && b.reasons.includes('table_cell_intrapar_split')
-                        ).length;
-                        if (existingCellIntrapars === 0 && !tableEntryTargets.has(tableStart)) {
-                            tableEntryTargets.set(tableStart, targetNeutralY);
-                        }
-
-                        const outcome = this.resolveIntraparCellBreak(
-                            candidate,
-                            currentStructural,
-                            targetNeutralY,
-                            currentLastBreakPos,
-                            usableHeight,
-                            existingCellIntrapars,
-                            getCumulativeDisplacement
-                        );
-
-                        if (outcome.status === 'accepted') {
-                            decision = outcome.decision;
-                            resolvedIntrapar = true;
-                            if (outcome.kind === 'transport') {
-                                pendingTransportTablePos = tableStart;
-                            } else {
-                                pendingIntraparTablePos = tableStart;
-                            }
-                        } else if (outcome.status === 'limit_exceeded' || existingCellIntrapars > 0) {
-                            // Rollback de quebras internas parciais da célula ao exceder limite ou falhar fragmentação posterior
-                            for (let bi = breaks.length - 1; bi >= 0; bi--) {
-                                if (breaks[bi].pos > tableStart && breaks[bi].pos < tableEnd && breaks[bi].reasons.includes('table_cell_intrapar_split')) {
-                                    breaks.splice(bi, 1);
-                                }
-                            }
-                            intraparTableBreakMeta.delete(tableStart);
-                            const entryTarget = tableEntryTargets.get(tableStart);
-                            if (entryTarget !== undefined) {
-                                targetNeutralY = entryTarget;
-                            }
-                            effectiveLastBreakPos = breaks.length > 0 ? breaks[breaks.length - 1].pos : 0;
-                            if (outcome.status === 'limit_exceeded') {
-                                overrideDiagMessage = outcome.message;
-                            }
-                        }
-                    } else if (
-                        candidate.kind === 'table' &&
-                        decision.code === 'ROWSPAN_GROUP_EXCEEDS_PAGE' &&
-                        candidate.tablePos !== undefined &&
-                        candidate.tableNode &&
-                        this.isEligibleFlatSingleRowMultiCellTable(candidate)
-                    ) {
-                        const integralOutcome = this.resolveIntegralTableTransport(
-                            candidate,
-                            targetNeutralY,
-                            currentLastBreakPos,
-                            usableHeight,
-                            getCumulativeDisplacement
-                        );
-                        if (integralOutcome.status === 'accepted') {
-                            decision = integralOutcome.decision;
-                            resolvedIntrapar = true;
-                        }
-                    }
-
-                    if (!resolvedIntrapar) {
-                        const alreadyBlockedTable =
-                            candidate.kind === 'table' &&
-                            blockedRegions.some(
-                                r =>
-                                    r.start === candidate.tablePos! &&
-                                    r.end === candidate.tablePos! + candidate.tableNode.nodeSize &&
-                                    Math.abs(r.targetNeutralY - targetNeutralY) < 0.01 &&
-                                    r.lastBreakPos === effectiveLastBreakPos
-                            );
-                        if (!alreadyBlockedTable) {
-                            diagnostics.push({
-                                code: decision.code || 'BLOCKED',
-                                pos: decision.pos,
-                                message: overrideDiagMessage || decision.reasons.join(', ')
-                            });
-                        }
-
-                        if (candidate.kind === 'table') {
-                            blockedRegionStart = candidate.tablePos!;
-                            blockedRegionEnd = candidate.tablePos! + candidate.tableNode.nodeSize;
-                        } else {
-                            blockedRegionStart = candidate.exactPos;
-                            blockedRegionEnd = candidate.exactPos + 10;
-                        }
-                        blockedRegions.push({
-                            start: blockedRegionStart,
-                            end: blockedRegionEnd,
-                            targetNeutralY,
-                            lastBreakPos: effectiveLastBreakPos,
-                        });
-                        if (atPendingManual) {
-                            const manualResult = emitManualBreakAtNeutralY(neutralY, true);
-                            if (manualResult === 'fatal') return;
-                            continue;
-                        }
-                        pos = guardManualStep(Math.max(pos + 1, blockedRegionEnd));
+                let activePlan: TabularBreakPlan | null = null;
+                if (candidate.kind === 'table' && candidate.tablePos !== undefined && candidate.tableNode) {
+                    const stepRes = this.tabularCoordinator.resolveInitialTableDecision(
+                        ctx,
+                        tabularAdapter,
+                        candidate,
+                        decision,
+                        diagnostics,
+                        atPendingManual,
+                        neutralY,
+                        guardManualStep,
+                        pos
+                    );
+                    if (stepRes.kind === 'blocked_advance') {
+                        blockedRegionStart = stepRes.blockStart;
+                        blockedRegionEnd = stepRes.blockEnd;
+                        pos = stepRes.advanceToPos;
                         continue;
                     }
+                    if (stepRes.kind === 'manual_preemption') {
+                        if (handleManualPreemption(stepRes.neutralY, stepRes.atPendingManual, stepRes.blockStart, stepRes.blockEnd) === 'fatal') return;
+                        continue;
+                    }
+                    activePlan = stepRes.plan;
+                    decision = activePlan.decision;
+                } else if (decision.status === 'blocked') {
+                    blockedRegionStart = candidate.exactPos;
+                    blockedRegionEnd = candidate.exactPos + 10;
+                    diagnostics.push({
+                        code: decision.code || 'BLOCKED',
+                        pos: decision.pos,
+                        message: decision.reasons.join(', ')
+                    });
+                    ctx.recordBlockedRegion(blockedRegionStart, blockedRegionEnd);
+                    if (atPendingManual) {
+                        const manualResult = emitManualBreakAtNeutralY(neutralY, true);
+                        if (manualResult === 'fatal') return;
+                        continue;
+                    }
+                    pos = guardManualStep(Math.max(pos + 1, blockedRegionEnd));
+                    continue;
+                } else {
+                    activePlan = {
+                        decision,
+                        fingerprint: ctx.captureFingerprint(decision.pos),
+                        scopePos: decision.pos,
+                    };
                 }
 
                 // ── Regra de Progresso (RET-02: compatibilidade estrita posição <-> renderer) ──
                 const { isStale, lastBreakPos } = checkProgressRule(decision, breaks);
                 if (isStale) {
                     if (candidate.kind === 'table') {
-                        // R2-02: Recover stale table decision ONLY via policy-validated tableRow > lastBreakPos
-                        // within the same table and before any pending manual break.
-                        let recoveredPolicyDecision: BreakDecision | null = null;
-                        let blockedPolicyDecision: BreakDecision | null = null;
-
-                        if (candidate.tablePos !== undefined && candidate.tableNode) {
-                            const nextCandidateRowPos = findNextAdmissibleTableRowPos(
-                                this.view.state.doc,
-                                candidate.tablePos,
-                                candidate.tableNode,
-                                lastBreakPos
-                            );
-                            if (nextCandidateRowPos !== null) {
-                                const rowNode = this.view.state.doc.nodeAt(nextCandidateRowPos);
-                                const rowFirstCell = rowNode
-                                    ? findFirstTableCellPos(this.view.state.doc, nextCandidateRowPos, rowNode)
-                                    : null;
-                                if (rowFirstCell !== null) {
-                                    const reevalCandidate: BreakCandidate = {
-                                        ...candidate,
-                                        exactPos: rowFirstCell,
-                                        naturalPos: rowFirstCell,
-                                    };
-                                    const reevalDecision = evaluateTablePolicies(reevalCandidate, this.view, this.layout);
-                                    validatePolicyDecision(reevalDecision, docSize);
-                                    const respectsManualCeiling =
-                                        nextManualPos === Infinity ||
-                                        reevalDecision.pos <= nextManualPos;
-                                    if (
-                                        reevalDecision.status === 'accepted' &&
-                                        reevalDecision.pos > lastBreakPos &&
-                                        isAdmissibleTableRowBreakPos(this.view.state.doc, reevalDecision.pos)
-                                    ) {
-                                        if (respectsManualCeiling) {
-                                            recoveredPolicyDecision = {
-                                                ...reevalDecision,
-                                                reasons: [...reevalDecision.reasons, 'stale_break_recovered_via_table_policy'],
-                                            };
-                                        } else {
-                                            // MF-P04 / MF-ACC-02: Alternative crosses pending manual break;
-                                            // abort automatic alternative and process/reach pending manual break first.
-                                            if (atPendingManual) {
-                                                const manualResult = emitManualBreakAtNeutralY(neutralY, true);
-                                                if (manualResult === 'fatal') return;
-                                                continue;
-                                            }
-                                            if (pos < nextManualPos) {
-                                                pos = Math.min(docSize, nextManualPos);
-                                                continue;
-                                            }
-                                            const manualResult = emitPendingManualBreakInDegenerateRegion(nextManualPos, false);
-                                            if (manualResult === 'fatal') return;
-                                            continue;
-                                        }
-                                    } else if (reevalDecision.status === 'blocked') {
-                                        blockedPolicyDecision = reevalDecision;
-                                    }
-                                }
-                            }
-                        }
-
-                        if (recoveredPolicyDecision) {
-                            diagnostics.push({
-                                code: 'STALE_BREAK',
-                                pos: recoveredPolicyDecision.pos,
-                                message: `Break decision at pos=${decision.pos} não avançou além da última quebra em ${lastBreakPos}. Recuperada sob política tabular para pos=${recoveredPolicyDecision.pos}.`
-                            });
-                            decision = recoveredPolicyDecision;
-                        } else {
-                            if (blockedPolicyDecision) {
-                                diagnostics.push({
-                                    code: blockedPolicyDecision.code || 'BLOCKED',
-                                    pos: blockedPolicyDecision.pos,
-                                    message: blockedPolicyDecision.reasons.join(', ')
-                                });
-                                if (candidate.tablePos !== undefined && candidate.tableNode) {
-                                    const tableEnd = candidate.tablePos + candidate.tableNode.nodeSize;
-                                    blockedRegions.push({
-                                        start: candidate.tablePos,
-                                        end: tableEnd,
-                                        targetNeutralY,
-                                        lastBreakPos,
-                                    });
-                                }
-                            } else {
-                                diagnostics.push({
-                                    code: 'STALE_BREAK',
-                                    pos,
-                                    message: `Break decision at pos=${decision.pos} e exactPos=${candidate.exactPos} sem tableRow admissível pelas políticas além de ${lastBreakPos}. Avançando sem fabricar quebra.`
-                                });
-                            }
-                            if (atPendingManual) {
-                                const manualResult = emitManualBreakAtNeutralY(neutralY, true);
-                                if (manualResult === 'fatal') return;
-                                continue;
-                            }
-                            pos = guardManualStep(Math.max(pos + SCAN_STRIDE, lastBreakPos + 1));
+                        const recoveryRes = this.tabularCoordinator.resolveStaleTableRecovery(
+                            ctx,
+                            tabularAdapter,
+                            candidate,
+                            decision,
+                            lastBreakPos,
+                            nextManualPos,
+                            atPendingManual,
+                            neutralY,
+                            diagnostics,
+                            guardManualStep,
+                            pos
+                        );
+                        if (recoveryRes.kind === 'blocked_advance') {
+                            blockedRegionStart = recoveryRes.blockStart;
+                            blockedRegionEnd = recoveryRes.blockEnd;
+                            pos = recoveryRes.advanceToPos;
                             continue;
                         }
+                        if (recoveryRes.kind === 'manual_preemption') {
+                            if (handleManualPreemption(recoveryRes.neutralY, recoveryRes.atPendingManual, recoveryRes.blockStart, recoveryRes.blockEnd) === 'fatal') return;
+                            continue;
+                        }
+                        activePlan = recoveryRes.plan;
+                        decision = activePlan.decision;
                     } else if (candidate.exactPos > lastBreakPos) {
                         diagnostics.push({
                             code: 'STALE_BREAK',
@@ -1646,6 +1590,11 @@ export class PaginationController {
                             reasons: [...decision.reasons, 'stale_break_recovered_to_exact_pos'],
                             renderer: 'linear-widget',
                             origin: 'automatic'
+                        };
+                        activePlan = {
+                            decision,
+                            fingerprint: ctx.captureFingerprint(decision.pos),
+                            scopePos: decision.pos,
                         };
                     } else {
                         diagnostics.push({
@@ -1731,10 +1680,13 @@ export class PaginationController {
                     const nlCrossesTarget =
                         typeof nlCoords.bottom === 'number' &&
                         nlCoords.bottom > nlCoords.top &&
-                        (nlCoords.bottom - nlDisp) > targetNeutralY &&
+                        (nlCoords.bottom - nlDisp) > ctx.targetNeutralY &&
                         isEmptyNewlineStart;
                     if (!nlCrossesTarget) {
                         decision.pos++;
+                        if (activePlan) {
+                            activePlan.scopePos = decision.pos;
+                        }
                     }
                 }
 
@@ -1840,9 +1792,29 @@ export class PaginationController {
                     if (
                         installedAtSamePos &&
                         coordsSpanHeight < installedAtSamePos.spec.effectiveDisplacement * 0.5 &&
-                        (coordsBefore.top - dispBefore) > targetNeutralY
+                        (coordsBefore.top - dispBefore) > ctx.targetNeutralY
                     ) {
                         dispBefore += installedAtSamePos.spec.effectiveDisplacement;
+                    } else if (
+                        !installedAtSamePos &&
+                        candidate.kind === 'linear' &&
+                        candidate.blockStart !== undefined &&
+                        candidate.blockStart > 1 &&
+                        decision.pos === candidate.blockStart &&
+                        candidate.dom &&
+                        candidate.dom.nodeType === 1
+                    ) {
+                        const blockRect = candidate.dom.getBoundingClientRect();
+                        if (
+                            blockRect.bottom > blockRect.top &&
+                            Number.isFinite(blockRect.top) &&
+                            Math.abs(coordsBefore.top - blockRect.top) <= 8
+                        ) {
+                            coordsBefore = {
+                                ...coordsBefore,
+                                top: blockRect.top,
+                            };
+                        }
                     }
                 }
                 const breakNeutralY = coordsBefore.top - dispBefore;
@@ -1850,43 +1822,31 @@ export class PaginationController {
                     console.error(`PaginationController: breakNeutralY não-finito em pos=${decision.pos}. Abortando.`);
                     return;
                 }
-                const difference = targetNeutralY - breakNeutralY;
+                const difference = ctx.targetNeutralY - breakNeutralY;
                 if (!Number.isFinite(difference)) {
                     console.error(`PaginationController: diferença T-n não-finita em quebra aceita (pos=${decision.pos}). Abortando.`);
                     return;
                 }
-                const spaceLeft = Math.max(0, difference); // r_i = max(0, T_i - n_i)
-                const effectiveDisplacement = totalGapSize + spaceLeft; // D_i = G + r_i
-                const intermediate = targetNeutralY + usableHeight;
-                const nextTarget = intermediate - spaceLeft; // T_{i+1} = T_i + U - r_i
 
-                // Validação estrita antes de incorporar a quebra aceita
-                if (!Number.isFinite(spaceLeft) || !Number.isFinite(effectiveDisplacement) || !Number.isFinite(intermediate) || !Number.isFinite(nextTarget)) {
-                    console.error(`PaginationController: derivação não-finita em quebra aceita (pos=${decision.pos}). Abortando rodada.`);
-                    return;
-                }
-                decision.effectiveDisplacement = effectiveDisplacement;
-
-                breaks.push(decision);
-
-                if (pendingTransportTablePos !== null) {
-                    tableEntryTargets.set(pendingTransportTablePos, nextTarget);
-                } else if (pendingIntraparTablePos !== null && candidate.tableNode) {
-                    const tStart = pendingIntraparTablePos;
-                    let meta = intraparTableBreakMeta.get(tStart);
-                    if (!meta) {
-                        meta = { tableEnd: tStart + candidate.tableNode.nodeSize, breaks: [] };
-                        intraparTableBreakMeta.set(tStart, meta);
+                const incorporationSpec: BreakIncorporationSpec = {
+                    decision,
+                    breakNeutralY,
+                    fingerprint: activePlan?.fingerprint ?? ctx.captureFingerprint(decision.pos),
+                    scopePos: activePlan?.scopePos ?? decision.pos,
+                    tableEntry: activePlan?.tableEntry,
+                    intrarowBoundary: activePlan?.intrarowBoundary,
+                    intracellSplit: activePlan?.intracellSplit,
+                };
+                const incResult = ctx.incorporateBreak(incorporationSpec);
+                if (!incResult.applied) {
+                    if (incResult.reason === 'invalid_numbers') {
+                        console.error(`PaginationController: derivação não-finita em quebra aceita (pos=${decision.pos}). Abortando rodada.`);
+                        return;
                     }
-                    meta.breaks.push({
-                        pos: decision.pos,
-                        targetNeutralY,
-                        spaceLeft,
-                        disp: effectiveDisplacement,
-                    });
+                    pos = advanceSafelyWithoutSkippingManual(Math.max(pos + 1, decision.pos), SCAN_STRIDE);
+                    continue;
                 }
 
-                targetNeutralY = nextTarget;
                 // MF-P03: If automatic break landed exactly at nextManualPos (coincident boundary),
                 // keep pos at nextManualPos so the next iteration processes the pending manual break
                 // instead of advancing pos past [nextManualPos, nextManualPos + manualNodeSize - 1].
@@ -1960,20 +1920,31 @@ export class PaginationController {
             }
         }
 
+        ctx.assertMetadataCoherence();
+
         const { decorations: cellVisualDecos, signature: cellFrameSignature } =
-            intraparTableBreakMeta.size > 0
-                ? this.buildFragmentedCellDecorations(intraparTableBreakMeta, totalGapSize, usableHeight, getCumulativeDisplacement)
+            ctx.intraparTableBreakMeta.size > 0
+                ? this.buildFragmentedCellDecorations(ctx.intraparTableBreakMeta, totalGapSize, usableHeight, getCumulativeDisplacement)
                 : { decorations: [] as Decoration[], signature: '' };
 
-        if (cellFrameSignature !== this.prevFragmentedCellSignature) {
+        const { decorations: rowVisualDecos, signature: rowFrameSignature } =
+            ctx.intrarowTableMeta.size > 0
+                ? this.buildCoordinatedIntrarowDecorations(ctx.intrarowTableMeta, totalGapSize, usableHeight, getCumulativeDisplacement)
+                : { decorations: [] as Decoration[], signature: '' };
+
+        const combinedFrameSignature = (cellFrameSignature || rowFrameSignature)
+            ? `${cellFrameSignature}||${rowFrameSignature}`
+            : '';
+        if (combinedFrameSignature !== this.prevFragmentedCellSignature) {
             changed = true;
         }
 
         if (changed) {
-            this.prevFragmentedCellSignature = cellFrameSignature;
+            this.prevFragmentedCellSignature = combinedFrameSignature;
             const decos = [
                 ...breaks.flatMap(b => createDecorationFromDecision(b, this.layout, totalGapSize, this.view.state.doc, this.visualMode)),
                 ...cellVisualDecos,
+                ...rowVisualDecos,
             ];
             const newSet = DecorationSet.create(this.view.state.doc, decos);
             let publicationResult: PaginationPublicationResult | void;
@@ -2078,7 +2049,7 @@ export class PaginationController {
         return isFlatParagraphCell(rowNode.firstChild, ADMITTED_VISUAL_TEXT_MARKS);
     }
 
-    private isEligibleFlatSingleRowMultiCellTable(candidate: BreakCandidate): boolean {
+    private isEligibleFlatSingleRowMultiCellTable(candidate: BreakCandidate, admittedMarks?: ReadonlySet<string>): boolean {
         if (
             candidate.kind !== 'table' ||
             candidate.tablePos === undefined ||
@@ -2099,11 +2070,103 @@ export class PaginationController {
             return false;
         }
         for (let c = 0; c < rowNode.childCount; c++) {
-            if (!isFlatParagraphCell(rowNode.child(c))) {
+            if (!isFlatParagraphCell(rowNode.child(c), admittedMarks)) {
                 return false;
             }
         }
         return true;
+    }
+
+    private resolveOverflowingTableClosingCandidate(
+        ctx: PlanningContext,
+        tablePos: number,
+        tableNode: any,
+        closingPos: number,
+        currentLastBreakPos: number,
+        usableHeight: number,
+        getCumulativeDisplacement: (atPos: number) => number
+    ): BreakCandidate | null {
+        const doc = this.view.state.doc;
+        const docSize = doc.content.size;
+        const tableEnd = tablePos + tableNode.nodeSize;
+        const closingFirstCell = findFirstTableCellPos(doc, tablePos, tableNode);
+        const closingMultiCellCandidate: BreakCandidate = {
+            kind: 'table',
+            exactPos: closingFirstCell ?? closingPos,
+            naturalPos: closingPos,
+            targetNeutralY: ctx.targetNeutralY,
+            tableNode,
+            tablePos,
+            map: TableMap.get(tableNode),
+            dom: this.view.nodeDOM(tablePos) as HTMLElement,
+            lastBreakPos: currentLastBreakPos,
+        };
+        const isSingleEligible =
+            (tablePos > currentLastBreakPos && this.isEligibleFlatSingleRowMultiCellTable(closingMultiCellCandidate)) ||
+            this.isEligibleFlatSingleRowMultiCellTable(closingMultiCellCandidate, ADMITTED_VISUAL_TEXT_MARKS) ||
+            this.isEligibleFlatSingleCellTable(closingMultiCellCandidate);
+
+        if (isSingleEligible) {
+            const closingBox = this.measureTableUnitBox(tablePos, ctx.targetNeutralY, usableHeight, getCumulativeDisplacement);
+            if (closingBox) {
+                const installedInsideTable =
+                    getCumulativeDisplacement(Math.min(docSize, tableEnd)) -
+                    getCumulativeDisplacement(Math.min(docSize, tablePos + 1));
+                if (closingBox.tableBottomNeutral - installedInsideTable > ctx.targetNeutralY + 0.5) {
+                    return closingMultiCellCandidate;
+                }
+            }
+        }
+        return null;
+    }
+
+    private findTableClosingOverflowOnStep(
+        ctx: PlanningContext,
+        checkPos: number,
+        nextScanPos: number,
+        nextManualPos: number,
+        usableHeight: number,
+        getCumulativeDisplacement: (atPos: number) => number
+    ): number | null {
+        const res = this.view.state.doc.resolve(checkPos);
+        let insideTableDepth = -1;
+        for (let d = 1; d <= res.depth; d++) {
+            if (res.node(d).type.name === 'table') {
+                insideTableDepth = d;
+                break;
+            }
+        }
+        if (insideTableDepth <= 0) return null;
+
+        const tablePos = res.before(insideTableDepth);
+        const tableNode = res.node(insideTableDepth);
+        const tableEnd = tablePos + tableNode.nodeSize;
+        const closingPos = tableEnd - 1;
+        const currentLastBreakPos = ctx.getLastBreakPos();
+
+        if (
+            ctx.isRegionBlockedInCurrentContext(tablePos, tableEnd) ||
+            currentLastBreakPos >= closingPos
+        ) {
+            return null;
+        }
+        const crossingTableExit = nextScanPos >= tableEnd;
+        const crossingManualCeiling =
+            nextManualPos !== Infinity && nextManualPos > tablePos && nextScanPos >= nextManualPos;
+        if (!crossingTableExit && !crossingManualCeiling) {
+            return null;
+        }
+
+        const candidate = this.resolveOverflowingTableClosingCandidate(
+            ctx,
+            tablePos,
+            tableNode,
+            closingPos,
+            currentLastBreakPos,
+            usableHeight,
+            getCumulativeDisplacement
+        );
+        return candidate ? closingPos : null;
     }
 
     private measureTableUnitBox(
@@ -2122,6 +2185,13 @@ export class PaginationController {
         const rawDom = this.view.nodeDOM(tablePos) as HTMLElement | null;
         const tableEl = resolveTableDomElement(rawDom);
         if (!tableEl) return null;
+        const hasRealCssLayout =
+            (typeof tableEl.offsetHeight === 'number' && tableEl.offsetHeight > 0) ||
+            (rawDom !== null && typeof rawDom.offsetHeight === 'number' && rawDom.offsetHeight > 0);
+        const hasInstanceRectMock =
+            Object.prototype.hasOwnProperty.call(tableEl, 'getBoundingClientRect') ||
+            (rawDom !== null && Object.prototype.hasOwnProperty.call(rawDom, 'getBoundingClientRect'));
+        if (!hasRealCssLayout && !hasInstanceRectMock) return null;
 
         const tRect = tableEl.getBoundingClientRect();
         if (
@@ -2233,6 +2303,300 @@ export class PaginationController {
         return null;
     }
 
+    private resolveCoordinatedIntrarowBreak(
+        candidate: BreakCandidate,
+        targetNeutralY: number,
+        currentLastBreakPos: number,
+        usableHeight: number,
+        totalGapSize: number,
+        existingRowIntrapars: number,
+        prevMeta: {
+            tablePos: number;
+            tableEnd: number;
+            cellCount: number;
+            boundaries: CoordinatedRowBoundaryRecord[];
+        } | undefined,
+        getCumulativeDisplacement: (atPos: number) => number
+    ): CoordinatedIntrarowOutcome {
+        const tablePos = candidate.tablePos!;
+        const tableNode = candidate.tableNode!;
+        const rowNode = tableNode.firstChild;
+        if (!rowNode || rowNode.type.name !== 'tableRow' || rowNode.childCount < 2) {
+            return { status: 'none' };
+        }
+
+        const priorBeforeTable = getCumulativeDisplacement(tablePos + 1);
+        const sheetBottomScreen =
+            existingRowIntrapars > 0 && prevMeta && prevMeta.boundaries.length >= existingRowIntrapars
+                ? prevMeta.boundaries[existingRowIntrapars - 1].sheetBottomScreen + totalGapSize + usableHeight
+                : priorBeforeTable + targetNeutralY;
+        const nextSheetTopScreen = sheetBottomScreen + totalGapSize;
+
+        // 1. Transporte de entrada (quando k === 0 e a 1ª unidade de alguma célula já não cabe no residual)
+        if (existingRowIntrapars === 0 && currentLastBreakPos < tablePos) {
+            let anyFirstUnitOverflows = false;
+            let maxOverflowFirstHeight = 0;
+            let firstOverflowBottom = 0;
+
+            let scanCellPos = tablePos + 2;
+            for (let c = 0; c < rowNode.childCount; c++) {
+                const cellNode = rowNode.child(c);
+                const firstChild = cellNode.childCount > 0 ? cellNode.child(0) : null;
+                if (firstChild) {
+                    const firstParaPos = scanCellPos + 1;
+                    const paraDom = this.view.nodeDOM(firstParaPos) as HTMLElement | null;
+                    if (paraDom) {
+                        const lines = firstChild.content.size === 0 ? [] : getVisualLines(paraDom);
+                        if (lines.length > 0) {
+                            const l0 = lines[0];
+                            if (l0.bottom > sheetBottomScreen + 0.5) {
+                                anyFirstUnitOverflows = true;
+                                firstOverflowBottom = l0.bottom;
+                                maxOverflowFirstHeight = Math.max(maxOverflowFirstHeight, l0.bottom - l0.top);
+                            }
+                        } else {
+                            const pRect = paraDom.getBoundingClientRect();
+                            if (pRect.height > 0 && pRect.bottom > sheetBottomScreen + 0.5) {
+                                anyFirstUnitOverflows = true;
+                                firstOverflowBottom = pRect.bottom;
+                                maxOverflowFirstHeight = Math.max(maxOverflowFirstHeight, pRect.height);
+                            }
+                        }
+                    }
+                }
+                scanCellPos += cellNode.nodeSize;
+            }
+
+            if (anyFirstUnitOverflows) {
+                const tableEl = resolveTableDomElement(this.view.nodeDOM(tablePos) as HTMLElement | null);
+                const rawEntryTop = tableEl ? tableEl.getBoundingClientRect().top : NaN;
+                const tableTopNeutral = (tableEl && Number.isFinite(rawEntryTop))
+                    ? (rawEntryTop - priorBeforeTable)
+                    : (firstOverflowBottom - maxOverflowFirstHeight - priorBeforeTable);
+                const pageTopNeutral = targetNeutralY - usableHeight;
+                if (tableTopNeutral > pageTopNeutral + 1 && maxOverflowFirstHeight <= usableHeight) {
+                    return {
+                        status: 'accepted',
+                        kind: 'transport',
+                        decision: {
+                            status: 'accepted',
+                            pos: tablePos,
+                            effectiveDisplacement: 0,
+                            reasons: ['table_cell_start_transport'],
+                            renderer: 'linear-widget',
+                            origin: 'automatic',
+                        },
+                    };
+                }
+            }
+        }
+
+        // 2. Planejamento coordenado por célula para a fronteira física k = existingRowIntrapars
+        const perCellSplits = new Map<number, CoordinatedCellSplit>();
+        let unresolvableOverflow = false;
+        let cellPos = tablePos + 2;
+
+        for (let c = 0; c < rowNode.childCount; c++) {
+            const cellNode = rowNode.child(c);
+            const cellDom = this.view.nodeDOM(cellPos) as HTMLElement | null;
+            const prevBoundary = prevMeta && prevMeta.boundaries.length > 0
+                ? prevMeta.boundaries[prevMeta.boundaries.length - 1]
+                : null;
+            const prevCellSplitPos = prevBoundary?.perCellSplits.get(c)?.pos ?? -1;
+            const minAllowedCellPos = Math.max(currentLastBreakPos, prevCellSplitPos);
+
+            const spacerEls = cellDom
+                ? Array.from(cellDom.querySelectorAll('.page-break-widget[data-intrapar-spacer="true"]')) as HTMLElement[]
+                : [];
+            const spacerInfos = spacerEls.map(el => {
+                const attrDisp = parseFloat(el.getAttribute('data-displacement') || '0');
+                const rect = el.getBoundingClientRect();
+                return {
+                    bottom: rect.bottom,
+                    disp: Number.isFinite(attrDisp) && attrDisp > 0 ? attrDisp : rect.height,
+                };
+            });
+
+            // Deslocamentos planejados neste passe ainda não materializados no DOM
+            const getPendingIntraDisp = (linePos: number, rawTop: number): number => {
+                if (!prevMeta || spacerInfos.length >= existingRowIntrapars) return 0;
+                let add = 0;
+                for (let j = spacerInfos.length; j < existingRowIntrapars; j++) {
+                    const prevSplit = prevMeta.boundaries[j]?.perCellSplits.get(c);
+                    if (prevSplit && (linePos >= prevSplit.pos || rawTop >= prevSplit.overflowTopScreen - 1)) {
+                        add += prevSplit.disp;
+                    }
+                }
+                return add;
+            };
+
+            // Neutralizar apenas spacers desta célula instalados em fronteiras posteriores (>= existingRowIntrapars)
+            const getFutureDispForTop = (rawTop: number): number => {
+                let sub = 0;
+                for (let si = existingRowIntrapars; si < spacerInfos.length; si++) {
+                    if (rawTop >= spacerInfos[si].bottom - 1) {
+                        sub += spacerInfos[si].disp;
+                    }
+                }
+                return sub;
+            };
+
+            const cellPadBottom = cellDom
+                ? ((parseFloat(window.getComputedStyle(cellDom).paddingBottom) || 0) + (parseFloat(window.getComputedStyle(cellDom).borderBottomWidth) || 0))
+                : 0;
+
+            let cellOverflowed = false;
+            let cellSplit: CoordinatedCellSplit | null = null;
+            let childPos = cellPos + 1;
+
+            for (let childIdx = 0; childIdx < cellNode.childCount; childIdx++) {
+                const child = cellNode.child(childIdx);
+                const childSize = child.nodeSize;
+                const childEnd = childPos + childSize;
+
+                if (childEnd > minAllowedCellPos) {
+                    const paraDom = this.view.nodeDOM(childPos) as HTMLElement | null;
+                    if (paraDom) {
+                        const lines = child.content.size === 0 ? [] : getVisualLines(paraDom);
+                        const extraBottom = childIdx === cellNode.childCount - 1 ? cellPadBottom : 0;
+
+                        if (lines.length === 0) {
+                            const pRect = paraDom.getBoundingClientRect();
+                            if (pRect.height > 0) {
+                                const pendingAdd = getPendingIntraDisp(childPos, pRect.top);
+                                const sub = getFutureDispForTop(pRect.top);
+                                const adjTop = pRect.top + pendingAdd - sub;
+                                const adjBottom = (pRect.bottom + extraBottom) + pendingAdd - sub;
+                                if (adjBottom > sheetBottomScreen + 0.5) {
+                                    cellOverflowed = true;
+                                    if (childIdx > 0 && childPos > minAllowedCellPos) {
+                                        cellSplit = {
+                                            pos: childPos,
+                                            overflowTopScreen: adjTop,
+                                            disp: Math.max(totalGapSize, nextSheetTopScreen - adjTop),
+                                        };
+                                    }
+                                    break;
+                                }
+                            }
+                        } else {
+                            let lastFittingIdx = -1;
+                            let firstOverflowIdx = -1;
+                            for (let li = 0; li < lines.length; li++) {
+                                const l = lines[li];
+                                if (
+                                    existingRowIntrapars > 0 &&
+                                    spacerInfos.length >= existingRowIntrapars &&
+                                    l.top < spacerInfos[existingRowIntrapars - 1].bottom - 1
+                                ) {
+                                    lastFittingIdx = li;
+                                    continue;
+                                }
+                                const pendingAdd = getPendingIntraDisp(childPos + 1, l.top);
+                                const sub = getFutureDispForTop(l.top);
+                                const effectiveExtra = li === lines.length - 1 ? extraBottom : 0;
+                                const adjBottom = (l.bottom + effectiveExtra) + pendingAdd - sub;
+                                if (adjBottom <= sheetBottomScreen + 0.5) {
+                                    lastFittingIdx = li;
+                                } else {
+                                    firstOverflowIdx = li;
+                                    break;
+                                }
+                            }
+
+                            if (firstOverflowIdx !== -1) {
+                                cellOverflowed = true;
+                                const overflowLine = lines[firstOverflowIdx];
+                                const splitPos = lastFittingIdx === -1
+                                    ? childPos
+                                    : this.findFirstPosOnVisualLine(paraDom, overflowLine);
+                                const pendingAdd = getPendingIntraDisp(splitPos ?? childPos, overflowLine.top);
+                                const overflowSub = getFutureDispForTop(overflowLine.top);
+                                const overflowTopScreen = overflowLine.top + pendingAdd - overflowSub;
+
+                                if (lastFittingIdx === -1) {
+                                    if (childIdx > 0 && childPos > minAllowedCellPos) {
+                                        cellSplit = {
+                                            pos: childPos,
+                                            overflowTopScreen,
+                                            disp: Math.max(totalGapSize, nextSheetTopScreen - overflowTopScreen),
+                                        };
+                                    }
+                                } else if (splitPos !== null && splitPos > minAllowedCellPos) {
+                                    cellSplit = {
+                                        pos: splitPos,
+                                        overflowTopScreen,
+                                        disp: Math.max(totalGapSize, nextSheetTopScreen - overflowTopScreen),
+                                    };
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                childPos += childSize;
+            }
+
+            if (cellOverflowed) {
+                if (!cellSplit) {
+                    unresolvableOverflow = true;
+                    break;
+                }
+                perCellSplits.set(c, cellSplit);
+            }
+
+            cellPos += cellNode.nodeSize;
+        }
+
+        if (unresolvableOverflow || perCellSplits.size === 0) {
+            return { status: 'none' };
+        }
+
+        if (existingRowIntrapars >= MAX_INTRAPAR_BREAKS_PER_CELL) {
+            return {
+                status: 'limit_exceeded',
+                message: `Linha 1xN excedeu o limite de ${MAX_INTRAPAR_BREAKS_PER_CELL} fronteiras internas (até 3 áreas úteis).`,
+            };
+        }
+
+        let anchorPos = Infinity;
+        let anchorSplit: CoordinatedCellSplit | null = null;
+        for (const split of perCellSplits.values()) {
+            if (split.pos < anchorPos) {
+                anchorPos = split.pos;
+                anchorSplit = split;
+            }
+        }
+        if (!anchorSplit || anchorPos <= currentLastBreakPos || !Number.isFinite(anchorPos)) {
+            return { status: 'none' };
+        }
+
+        const spaceLeft = Math.max(0, sheetBottomScreen - anchorSplit.overflowTopScreen);
+        const disp = totalGapSize + spaceLeft;
+
+        return {
+            status: 'accepted',
+            kind: 'intrarow',
+            decision: {
+                status: 'accepted',
+                pos: anchorPos,
+                effectiveDisplacement: 0,
+                reasons: ['table_cell_intrapar_split', 'table_row_intrapar_split'],
+                renderer: 'linear-widget',
+                origin: 'automatic',
+            },
+            boundaryRecord: {
+                boundaryIdx: existingRowIntrapars,
+                anchorPos,
+                targetNeutralY,
+                sheetBottomScreen,
+                spaceLeft,
+                disp,
+                perCellSplits,
+            },
+        };
+    }
+
     private resolveIntraparCellBreak(
         candidate: BreakCandidate,
         currentStructural: readonly any[],
@@ -2241,10 +2605,7 @@ export class PaginationController {
         usableHeight: number,
         existingCellIntrapars: number,
         getCumulativeDisplacement: (atPos: number) => number
-    ):
-        | { status: 'accepted'; kind: 'transport' | 'intracell'; decision: BreakDecision }
-        | { status: 'limit_exceeded'; message: string }
-        | { status: 'none' } {
+    ): IntraparCellOutcome {
         const tablePos = candidate.tablePos!;
         const tableNode = candidate.tableNode!;
         const cellNode = tableNode.firstChild?.firstChild;
@@ -2438,8 +2799,173 @@ export class PaginationController {
         return { status: 'none' };
     }
 
+    private buildSingleCellFragmentOverlay(
+        cellPos: number,
+        cellNode: any,
+        totalGapSize: number,
+        priorDispBeforeCell: number,
+        boundaryYs: ReadonlyArray<{ bottomY: number; nextTopY: number }>
+    ): { decorations: Decoration[]; signature: string } | null {
+        if (boundaryYs.length === 0) return null;
+        const cellDom = this.view.nodeDOM(cellPos) as HTMLElement | null;
+        if (!cellDom) return null;
+
+        const cs = window.getComputedStyle(cellDom);
+        const topWidth = parseFloat(cs.borderTopWidth) || 0;
+        const rightWidth = parseFloat(cs.borderRightWidth) || 0;
+        const bottomWidth = parseFloat(cs.borderBottomWidth) || 0;
+        const leftWidth = parseFloat(cs.borderLeftWidth) || 0;
+        const topStyle = cs.borderTopStyle || 'none';
+        const rightStyle = cs.borderRightStyle || 'none';
+        const bottomStyle = cs.borderBottomStyle || 'none';
+        const leftStyle = cs.borderLeftStyle || 'none';
+
+        const isTransparentColor = (c: string | null | undefined): boolean =>
+            !c || c === 'transparent' || c === 'rgba(0, 0, 0, 0)';
+
+        const prevCached = this.cellOriginalBorderCache.get(cellDom);
+        const isCurrentlyFragmented = cellDom.classList.contains('document-fragmented-cell');
+        const computedColorsVisible =
+            !isTransparentColor(cs.borderTopColor) ||
+            !isTransparentColor(cs.borderRightColor) ||
+            !isTransparentColor(cs.borderBottomColor) ||
+            !isTransparentColor(cs.borderLeftColor);
+
+        const cached: CachedCellBorder = (!prevCached || !isCurrentlyFragmented || computedColorsVisible)
+            ? {
+                topWidth,
+                rightWidth,
+                bottomWidth,
+                leftWidth,
+                topStyle,
+                rightStyle,
+                bottomStyle,
+                leftStyle,
+                topColor: cs.borderTopColor || 'transparent',
+                rightColor: cs.borderRightColor || 'transparent',
+                bottomColor: cs.borderBottomColor || 'transparent',
+                leftColor: cs.borderLeftColor || 'transparent',
+            }
+            : {
+                ...prevCached,
+                topWidth,
+                rightWidth,
+                bottomWidth,
+                leftWidth,
+                topStyle,
+                rightStyle,
+                bottomStyle,
+                leftStyle,
+            };
+        this.cellOriginalBorderCache.set(cellDom, cached);
+
+        const visibleEdges = [
+            { w: cached.topWidth, s: cached.topStyle, c: cached.topColor },
+            { w: cached.rightWidth, s: cached.rightStyle, c: cached.rightColor },
+            { w: cached.bottomWidth, s: cached.bottomStyle, c: cached.bottomColor },
+            { w: cached.leftWidth, s: cached.leftStyle, c: cached.leftColor },
+        ].filter(e => e.w > 0 && e.s !== 'none' && !isTransparentColor(e.c));
+
+        if (visibleEdges.length === 0) {
+            return null;
+        }
+        const fallbackSplitColor = visibleEdges[0].c;
+        const splitBottomColor = !isTransparentColor(cached.bottomColor) ? cached.bottomColor : fallbackSplitColor;
+        const splitTopColor = !isTransparentColor(cached.topColor) ? cached.topColor : fallbackSplitColor;
+
+        const tdRect = cellDom.getBoundingClientRect();
+        const tdTopScreen = tdRect.top;
+        const tdTopNeutral = tdTopScreen - priorDispBeforeCell;
+        const originY = tdTopScreen + cached.topWidth;
+
+        const nodeDeco = Decoration.node(
+            cellPos,
+            cellPos + cellNode.nodeSize,
+            { class: 'document-fragmented-cell' },
+            { structural: false }
+        );
+
+        const overlayRoot = document.createElement('div');
+        overlayRoot.className = 'document-cell-fragment-overlay';
+        overlayRoot.setAttribute('data-cell-fragments', String(boundaryYs.length + 1));
+        overlayRoot.style.position = 'absolute';
+        overlayRoot.style.top = '0';
+        overlayRoot.style.left = '0';
+        overlayRoot.style.width = '100%';
+        overlayRoot.style.height = '100%';
+        overlayRoot.style.pointerEvents = 'none';
+        overlayRoot.style.userSelect = 'none';
+
+        const fragSpecs: string[] = [];
+
+        // Fragmento 0
+        const h0 = Math.max(0, boundaryYs[0].bottomY - tdTopScreen);
+        const frame0 = document.createElement('div');
+        frame0.className = 'document-cell-fragment-frame';
+        frame0.setAttribute('data-fragment-index', '0');
+        frame0.style.top = `-${cached.topWidth}px`;
+        frame0.style.left = `-${cached.leftWidth}px`;
+        frame0.style.right = `-${cached.rightWidth}px`;
+        frame0.style.height = `${h0}px`;
+        frame0.style.borderTop = `${cached.topWidth}px ${cached.topStyle} ${cached.topColor}`;
+        frame0.style.borderLeft = `${cached.leftWidth}px ${cached.leftStyle} ${cached.leftColor}`;
+        frame0.style.borderRight = `${cached.rightWidth}px ${cached.rightStyle} ${cached.rightColor}`;
+        frame0.style.borderBottom = `${Math.max(1, cached.bottomWidth)}px dashed ${splitBottomColor}`;
+        overlayRoot.appendChild(frame0);
+        fragSpecs.push(`0:${h0.toFixed(2)}`);
+
+        // Fragmentos intermediários
+        for (let bi = 1; bi < boundaryYs.length; bi++) {
+            const fragTopScreenY = boundaryYs[bi - 1].nextTopY;
+            const fragBottomScreenY = boundaryYs[bi].bottomY;
+            const relTop = fragTopScreenY - originY;
+            const fragHeight = Math.max(0, fragBottomScreenY - fragTopScreenY);
+            const frameMid = document.createElement('div');
+            frameMid.className = 'document-cell-fragment-frame';
+            frameMid.setAttribute('data-fragment-index', String(bi));
+            frameMid.style.top = `${relTop}px`;
+            frameMid.style.left = `-${cached.leftWidth}px`;
+            frameMid.style.right = `-${cached.rightWidth}px`;
+            frameMid.style.height = `${fragHeight}px`;
+            frameMid.style.borderTop = `${Math.max(1, cached.topWidth)}px dashed ${splitTopColor}`;
+            frameMid.style.borderLeft = `${cached.leftWidth}px ${cached.leftStyle} ${cached.leftColor}`;
+            frameMid.style.borderRight = `${cached.rightWidth}px ${cached.rightStyle} ${cached.rightColor}`;
+            frameMid.style.borderBottom = `${Math.max(1, cached.bottomWidth)}px dashed ${splitBottomColor}`;
+            overlayRoot.appendChild(frameMid);
+            fragSpecs.push(`${bi}:${relTop.toFixed(2)}:${fragHeight.toFixed(2)}`);
+        }
+
+        // Último fragmento
+        const lastTopScreenY = boundaryYs[boundaryYs.length - 1].nextTopY;
+        const lastRelTop = lastTopScreenY - originY;
+        const frameLast = document.createElement('div');
+        frameLast.className = 'document-cell-fragment-frame';
+        frameLast.setAttribute('data-fragment-index', String(boundaryYs.length));
+        frameLast.style.top = `${lastRelTop}px`;
+        frameLast.style.bottom = `-${cached.bottomWidth}px`;
+        frameLast.style.left = `-${cached.leftWidth}px`;
+        frameLast.style.right = `-${cached.rightWidth}px`;
+        frameLast.style.borderTop = `${Math.max(1, cached.topWidth)}px dashed ${splitTopColor}`;
+        frameLast.style.borderLeft = `${cached.leftWidth}px ${cached.leftStyle} ${cached.leftColor}`;
+        frameLast.style.borderRight = `${cached.rightWidth}px ${cached.rightStyle} ${cached.rightColor}`;
+        frameLast.style.borderBottom = `${cached.bottomWidth}px ${cached.bottomStyle} ${cached.bottomColor}`;
+        overlayRoot.appendChild(frameLast);
+        fragSpecs.push(`last:${lastRelTop.toFixed(2)}`);
+
+        const overlayDeco = Decoration.widget(
+            cellPos + cellNode.nodeSize - 1,
+            overlayRoot,
+            { side: 1, ignoreSelection: true, structural: false } as any
+        );
+        const borderSig = `${cached.topWidth}:${cached.rightWidth}:${cached.bottomWidth}:${cached.leftWidth}:${cached.topStyle}:${cached.rightStyle}:${cached.bottomStyle}:${cached.leftStyle}:${cached.topColor}:${cached.rightColor}:${cached.bottomColor}:${cached.leftColor}:g${totalGapSize.toFixed(2)}:p${priorDispBeforeCell.toFixed(2)}`;
+        return {
+            decorations: [nodeDeco, overlayDeco],
+            signature: `${cellPos}@${tdTopNeutral.toFixed(2)}{${borderSig}}[${fragSpecs.join(',')}]`,
+        };
+    }
+
     private buildFragmentedCellDecorations(
-        intraparTableBreakMeta: Map<number, { tableEnd: number; breaks: IntraparBreakRecord[] }>,
+        intraparTableBreakMeta: Map<number, { tableEnd: number; breaks: Array<{ pos: number; targetNeutralY: number; spaceLeft: number; disp: number }> }>,
         totalGapSize: number,
         usableHeight: number,
         getCumulativeDisplacement: (atPos: number) => number
@@ -2456,173 +2982,95 @@ export class PaginationController {
             const cellNode = doc.nodeAt(cellPos);
             if (!cellNode || cellNode.type.name !== 'tableCell') continue;
 
-            const cellDom = this.view.nodeDOM(cellPos) as HTMLElement | null;
-            if (!cellDom) continue;
-
-            const cs = window.getComputedStyle(cellDom);
-            const topWidth = parseFloat(cs.borderTopWidth) || 0;
-            const rightWidth = parseFloat(cs.borderRightWidth) || 0;
-            const bottomWidth = parseFloat(cs.borderBottomWidth) || 0;
-            const leftWidth = parseFloat(cs.borderLeftWidth) || 0;
-            const topStyle = cs.borderTopStyle || 'none';
-            const rightStyle = cs.borderRightStyle || 'none';
-            const bottomStyle = cs.borderBottomStyle || 'none';
-            const leftStyle = cs.borderLeftStyle || 'none';
-
-            const isTransparentColor = (c: string | null | undefined): boolean =>
-                !c || c === 'transparent' || c === 'rgba(0, 0, 0, 0)';
-
-            const prevCached = this.cellOriginalBorderCache.get(cellDom);
-            const isCurrentlyFragmented = cellDom.classList.contains('document-fragmented-cell');
-            const computedColorsVisible =
-                !isTransparentColor(cs.borderTopColor) ||
-                !isTransparentColor(cs.borderRightColor) ||
-                !isTransparentColor(cs.borderBottomColor) ||
-                !isTransparentColor(cs.borderLeftColor);
-
-            const cached: CachedCellBorder = (!prevCached || !isCurrentlyFragmented || computedColorsVisible)
-                ? {
-                    topWidth,
-                    rightWidth,
-                    bottomWidth,
-                    leftWidth,
-                    topStyle,
-                    rightStyle,
-                    bottomStyle,
-                    leftStyle,
-                    topColor: cs.borderTopColor || 'transparent',
-                    rightColor: cs.borderRightColor || 'transparent',
-                    bottomColor: cs.borderBottomColor || 'transparent',
-                    leftColor: cs.borderLeftColor || 'transparent',
-                }
-                : {
-                    ...prevCached,
-                    topWidth,
-                    rightWidth,
-                    bottomWidth,
-                    leftWidth,
-                    topStyle,
-                    rightStyle,
-                    bottomStyle,
-                    leftStyle,
-                };
-            this.cellOriginalBorderCache.set(cellDom, cached);
-
-            const visibleEdges = [
-                { w: cached.topWidth, s: cached.topStyle, c: cached.topColor },
-                { w: cached.rightWidth, s: cached.rightStyle, c: cached.rightColor },
-                { w: cached.bottomWidth, s: cached.bottomStyle, c: cached.bottomColor },
-                { w: cached.leftWidth, s: cached.leftStyle, c: cached.leftColor },
-            ].filter(e => e.w > 0 && e.s !== 'none' && !isTransparentColor(e.c));
-
-            if (visibleEdges.length === 0) {
-                continue;
-            }
-            const fallbackSplitColor = visibleEdges[0].c;
-            const splitBottomColor = !isTransparentColor(cached.bottomColor) ? cached.bottomColor : fallbackSplitColor;
-            const splitTopColor = !isTransparentColor(cached.topColor) ? cached.topColor : fallbackSplitColor;
-
-            const tdRect = cellDom.getBoundingClientRect();
             const priorDispBeforeCell = getCumulativeDisplacement(cellPos);
-            const tdTopScreen = tdRect.top;
-            const tdTopNeutral = tdTopScreen - priorDispBeforeCell;
-            const originY = tdTopScreen + cached.topWidth;
-
-            const nodeDeco = Decoration.node(
-                cellPos,
-                cellPos + cellNode.nodeSize,
-                { class: 'document-fragmented-cell' },
-                { structural: false }
-            );
-            decorations.push(nodeDeco);
-
-            const overlayRoot = document.createElement('div');
-            overlayRoot.className = 'document-cell-fragment-overlay';
-            overlayRoot.setAttribute('data-cell-fragments', String(cellBreaks.length + 1));
-            overlayRoot.style.position = 'absolute';
-            overlayRoot.style.top = '0';
-            overlayRoot.style.left = '0';
-            overlayRoot.style.width = '100%';
-            overlayRoot.style.height = '100%';
-            overlayRoot.style.pointerEvents = 'none';
-            overlayRoot.style.userSelect = 'none';
-
+            const boundaryYs: Array<{ bottomY: number; nextTopY: number }> = [];
             let accBeforeBreak = 0;
-            const fragSpecs: string[] = [];
-
-            // Fragmento 0 (entrada da célula até usableBottom_0)
-            const firstBreak = cellBreaks[0];
-            const firstBottomY = firstBreak.targetNeutralY + priorDispBeforeCell;
-            const h0 = Math.max(0, firstBottomY - tdTopScreen);
-            const frame0 = document.createElement('div');
-            frame0.className = 'document-cell-fragment-frame';
-            frame0.setAttribute('data-fragment-index', '0');
-            frame0.style.top = `-${cached.topWidth}px`;
-            frame0.style.left = `-${cached.leftWidth}px`;
-            frame0.style.right = `-${cached.rightWidth}px`;
-            frame0.style.height = `${h0}px`;
-            frame0.style.borderTop = `${cached.topWidth}px ${cached.topStyle} ${cached.topColor}`;
-            frame0.style.borderLeft = `${cached.leftWidth}px ${cached.leftStyle} ${cached.leftColor}`;
-            frame0.style.borderRight = `${cached.rightWidth}px ${cached.rightStyle} ${cached.rightColor}`;
-            frame0.style.borderBottom = `${Math.max(1, cached.bottomWidth)}px dashed ${splitBottomColor}`;
-            overlayRoot.appendChild(frame0);
-            fragSpecs.push(`0:${h0.toFixed(2)}`);
-
-            // Fragmentos intermediários (quando houver >= 2 quebras internas)
-            for (let bi = 1; bi < cellBreaks.length; bi++) {
-                const prevB = cellBreaks[bi - 1];
+            for (let bi = 0; bi < cellBreaks.length; bi++) {
                 const curB = cellBreaks[bi];
-                const fragTopScreenY = prevB.targetNeutralY + priorDispBeforeCell + accBeforeBreak + totalGapSize;
-                accBeforeBreak += prevB.disp;
-                const fragBottomScreenY = curB.targetNeutralY + priorDispBeforeCell + accBeforeBreak;
-                const relTop = fragTopScreenY - originY;
-                const fragHeight = Math.max(0, fragBottomScreenY - fragTopScreenY);
-                const frameMid = document.createElement('div');
-                frameMid.className = 'document-cell-fragment-frame';
-                frameMid.setAttribute('data-fragment-index', String(bi));
-                frameMid.style.top = `${relTop}px`;
-                frameMid.style.left = `-${cached.leftWidth}px`;
-                frameMid.style.right = `-${cached.rightWidth}px`;
-                frameMid.style.height = `${fragHeight}px`;
-                frameMid.style.borderTop = `${Math.max(1, cached.topWidth)}px dashed ${splitTopColor}`;
-                frameMid.style.borderLeft = `${cached.leftWidth}px ${cached.leftStyle} ${cached.leftColor}`;
-                frameMid.style.borderRight = `${cached.rightWidth}px ${cached.rightStyle} ${cached.rightColor}`;
-                frameMid.style.borderBottom = `${Math.max(1, cached.bottomWidth)}px dashed ${splitBottomColor}`;
-                overlayRoot.appendChild(frameMid);
-                fragSpecs.push(`${bi}:${relTop.toFixed(2)}:${fragHeight.toFixed(2)}`);
+                const bottomY = curB.targetNeutralY + priorDispBeforeCell + accBeforeBreak;
+                const nextTopY = bottomY + totalGapSize;
+                boundaryYs.push({ bottomY, nextTopY });
+                accBeforeBreak += curB.disp;
             }
 
-            // Último fragmento (ancorado até a borda inferior real do td via bottom)
-            const lastBreak = cellBreaks[cellBreaks.length - 1];
-            const lastTopScreenY = lastBreak.targetNeutralY + priorDispBeforeCell + accBeforeBreak + totalGapSize;
-            const lastRelTop = lastTopScreenY - originY;
-            const frameLast = document.createElement('div');
-            frameLast.className = 'document-cell-fragment-frame';
-            frameLast.setAttribute('data-fragment-index', String(cellBreaks.length));
-            frameLast.style.top = `${lastRelTop}px`;
-            frameLast.style.bottom = `-${cached.bottomWidth}px`;
-            frameLast.style.left = `-${cached.leftWidth}px`;
-            frameLast.style.right = `-${cached.rightWidth}px`;
-            frameLast.style.borderTop = `${Math.max(1, cached.topWidth)}px dashed ${splitTopColor}`;
-            frameLast.style.borderLeft = `${cached.leftWidth}px ${cached.leftStyle} ${cached.leftColor}`;
-            frameLast.style.borderRight = `${cached.rightWidth}px ${cached.rightStyle} ${cached.rightColor}`;
-            frameLast.style.borderBottom = `${cached.bottomWidth}px ${cached.bottomStyle} ${cached.bottomColor}`;
-            overlayRoot.appendChild(frameLast);
-            fragSpecs.push(`last:${lastRelTop.toFixed(2)}`);
-
-            // Garantir que usableHeight/totalGapSize foram validados
             void usableHeight;
-
-            const overlayDeco = Decoration.widget(
-                cellPos + cellNode.nodeSize - 1,
-                overlayRoot,
-                { side: 1, ignoreSelection: true, structural: false } as any
-            );
-            decorations.push(overlayDeco);
-            const borderSig = `${cached.topWidth}:${cached.rightWidth}:${cached.bottomWidth}:${cached.leftWidth}:${cached.topStyle}:${cached.rightStyle}:${cached.bottomStyle}:${cached.leftStyle}:${cached.topColor}:${cached.rightColor}:${cached.bottomColor}:${cached.leftColor}:g${totalGapSize.toFixed(2)}:p${priorDispBeforeCell.toFixed(2)}`;
-            sigParts.push(`${cellPos}@${tdTopNeutral.toFixed(2)}{${borderSig}}[${fragSpecs.join(',')}]`);
+            const built = this.buildSingleCellFragmentOverlay(cellPos, cellNode, totalGapSize, priorDispBeforeCell, boundaryYs);
+            if (built) {
+                decorations.push(...built.decorations);
+                sigParts.push(built.signature);
+            }
         }
 
         return { decorations, signature: sigParts.join('|') };
+    }
+
+    private buildCoordinatedIntrarowDecorations(
+        intrarowTableMeta: Map<number, {
+            tablePos: number;
+            tableEnd: number;
+            cellCount: number;
+            boundaries: CoordinatedRowBoundaryRecord[];
+        }>,
+        totalGapSize: number,
+        usableHeight: number,
+        getCumulativeDisplacement: (atPos: number) => number
+    ): { decorations: Decoration[]; signature: string } {
+        const decorations: Decoration[] = [];
+        const sigParts: string[] = [];
+        const doc = this.view.state.doc;
+
+        for (const [tablePos, meta] of intrarowTableMeta.entries()) {
+            if (meta.boundaries.length === 0) continue;
+            const tableNode = doc.nodeAt(tablePos);
+            const rowNode = tableNode?.firstChild;
+            if (!rowNode || rowNode.type.name !== 'tableRow') continue;
+
+            const priorBeforeTable = getCumulativeDisplacement(tablePos + 1);
+            const spacerSigs: string[] = [];
+
+            for (const b of meta.boundaries) {
+                for (const [cellIdx, split] of b.perCellSplits.entries()) {
+                    if (split.pos !== b.anchorPos) {
+                        const spacerEl = createIntraparSpacerElement(
+                            split.disp,
+                            totalGapSize,
+                            this.layout,
+                            ['table_cell_intrapar_split', 'table_row_intrapar_split'],
+                            { 'data-intrarow-coordinated': 'true', 'data-cell-index': String(cellIdx) }
+                        );
+                        decorations.push(
+                            Decoration.widget(split.pos, spacerEl, {
+                                side: -1,
+                                ignoreSelection: true,
+                                structural: false,
+                            } as any)
+                        );
+                    }
+                    spacerSigs.push(`b${b.boundaryIdx}c${cellIdx}@${split.pos}:${split.disp.toFixed(2)}`);
+                }
+            }
+
+            const boundaryYs = meta.boundaries.map(b => ({
+                bottomY: b.sheetBottomScreen,
+                nextTopY: b.sheetBottomScreen + totalGapSize,
+            }));
+
+            let cellPos = tablePos + 2;
+            const cellFrameSigs: string[] = [];
+            for (let c = 0; c < rowNode.childCount; c++) {
+                const cellNode = rowNode.child(c);
+                const built = this.buildSingleCellFragmentOverlay(cellPos, cellNode, totalGapSize, priorBeforeTable, boundaryYs);
+                if (built) {
+                    decorations.push(...built.decorations);
+                    cellFrameSigs.push(built.signature);
+                }
+                cellPos += cellNode.nodeSize;
+            }
+
+            void usableHeight;
+            sigParts.push(`${tablePos}[${spacerSigs.join(';')}][${cellFrameSigs.join('|')}]`);
+        }
+
+        return { decorations, signature: sigParts.join('||') };
     }
 }

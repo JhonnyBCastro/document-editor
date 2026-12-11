@@ -1,0 +1,427 @@
+import type { BreakDecision } from './types';
+
+export type IntraparBreakRecord = {
+    pos: number;
+    targetNeutralY: number;
+    spaceLeft: number;
+    disp: number;
+};
+
+export type CoordinatedCellSplit = {
+    pos: number;
+    overflowTopScreen: number;
+    disp: number;
+};
+
+export type CoordinatedRowBoundaryRecord = {
+    boundaryIdx: number;
+    anchorPos: number;
+    targetNeutralY: number;
+    sheetBottomScreen: number;
+    spaceLeft: number;
+    disp: number;
+    perCellSplits: Map<number, CoordinatedCellSplit>;
+};
+
+export type TableEntryRecord = {
+    tablePos: number;
+    kind: 'table_cell_start_transport' | 'table_integral_transport';
+    targetBeforeEntry: number;
+    targetAfterEntry: number;
+    transportBreakPos: number;
+};
+
+export type BlockedRegionRecord = {
+    start: number;
+    end: number;
+    targetNeutralY: number;
+    lastBreakPos: number;
+    plannedDispAtStart: number;
+    contextEpoch: number;
+};
+
+export type EvaluationContextFingerprint = {
+    contextEpoch: number;
+    targetNeutralY: number;
+    lastBreakPos: number;
+    plannedDispAtScope: number;
+};
+
+export type BreakIncorporationSpec = {
+    decision: BreakDecision;
+    breakNeutralY: number;
+    fingerprint: EvaluationContextFingerprint;
+    scopePos: number;
+    tableEntry?: {
+        tablePos: number;
+        kind: 'table_cell_start_transport' | 'table_integral_transport';
+    };
+    intrarowBoundary?: {
+        tablePos: number;
+        tableEnd: number;
+        cellCount: number;
+        record: CoordinatedRowBoundaryRecord;
+    };
+    intracellSplit?: {
+        tablePos: number;
+        tableEnd: number;
+    };
+};
+
+export type ReversalScopeSpec =
+    | {
+        kind: 'row_intrarow';
+        tablePos: number;
+        tableEnd: number;
+    }
+    | {
+        kind: 'cell_intrapar';
+        tablePos: number;
+        tableEnd: number;
+    };
+
+export type IncorporationResult =
+    | { applied: true; spaceLeft: number; effectiveDisplacement: number; nextTarget: number }
+    | { applied: false; reason: 'stale_context' | 'invalid_numbers' };
+
+export type ReversalResult = {
+    revertedBreaksCount: number;
+    preservedEntryTransport: boolean;
+    preservedPrefixCount: number;
+    restoredTarget: number;
+};
+
+/**
+ * Contexto explícito de planejamento de um único passe em `performLayout`.
+ * Distingue deslocamentos já instalados no DOM (`installedStructural`) de decisões
+ * planejadas/revertidas no próprio passe (`breaks`, metas e `targetNeutralY`),
+ * mantendo validade contextual (época/fingerprint), incorporação atômica e reversão por escopo.
+ */
+export class PlanningContext {
+    public readonly installedStructural: readonly any[];
+    public readonly docSize: number;
+    public readonly startY: number;
+    public readonly usableHeight: number;
+    public readonly totalGapSize: number;
+    public readonly sheetStride: number;
+
+    public readonly breaks: BreakDecision[] = [];
+    public readonly tableEntries = new Map<number, TableEntryRecord>();
+    public readonly intraparTableBreakMeta = new Map<number, { tableEnd: number; breaks: IntraparBreakRecord[] }>();
+    public readonly intrarowTableMeta = new Map<number, {
+        tablePos: number;
+        tableEnd: number;
+        cellCount: number;
+        boundaries: CoordinatedRowBoundaryRecord[];
+    }>();
+    public readonly blockedRegions: BlockedRegionRecord[] = [];
+
+    public targetNeutralY: number;
+    private _contextEpoch = 0;
+
+    constructor(params: {
+        installedStructural: readonly any[];
+        docSize: number;
+        startY: number;
+        usableHeight: number;
+        totalGapSize: number;
+        initialTargetNeutralY: number;
+    }) {
+        this.installedStructural = params.installedStructural;
+        this.docSize = params.docSize;
+        this.startY = params.startY;
+        this.usableHeight = params.usableHeight;
+        this.totalGapSize = params.totalGapSize;
+        this.sheetStride = params.usableHeight + params.totalGapSize;
+        this.targetNeutralY = params.initialTargetNeutralY;
+    }
+
+    public get contextEpoch(): number {
+        return this._contextEpoch;
+    }
+
+    public getLastBreakPos(): number {
+        return this.breaks.length > 0 ? this.breaks[this.breaks.length - 1].pos : 0;
+    }
+
+    /** Deslocamento cumulativo das decorações atualmente instaladas no DOM antes de `atPos` (`d.from < atPos`). */
+    public getInstalledDisplacementBefore(atPos: number): number {
+        const len = this.installedStructural.length;
+        if (len === 0) return 0;
+        let total = 0;
+        for (let i = 0; i < len; i++) {
+            const d = this.installedStructural[i];
+            if (d.from >= atPos) break;
+            const disp = d.spec.effectiveDisplacement;
+            const nextTotal = total + disp;
+            if (!Number.isFinite(nextTotal)) {
+                return Number.NaN;
+            }
+            total = nextTotal;
+        }
+        return total;
+    }
+
+    /** Deslocamento cumulativo planejado no passe atual para quebras aceitas até `atPos`. */
+    public getPlannedDisplacementBefore(atPos: number, inclusive = false): number {
+        let total = 0;
+        for (let i = 0; i < this.breaks.length; i++) {
+            const b = this.breaks[i];
+            if (inclusive ? b.pos > atPos : b.pos >= atPos) break;
+            total += b.effectiveDisplacement;
+        }
+        return total;
+    }
+
+    /** Projeta coordenada DOM instalada para a posição em tela resultante das decisões incorporadas neste passe. */
+    public domYToPlannedScreenY(domY: number, refPos: number, inclusivePlanned = false): number {
+        const installed = this.getInstalledDisplacementBefore(refPos);
+        const planned = this.getPlannedDisplacementBefore(refPos, inclusivePlanned);
+        return (domY - installed) + planned;
+    }
+
+    public captureFingerprint(scopePos: number): EvaluationContextFingerprint {
+        return {
+            contextEpoch: this._contextEpoch,
+            targetNeutralY: this.targetNeutralY,
+            lastBreakPos: this.getLastBreakPos(),
+            plannedDispAtScope: this.getPlannedDisplacementBefore(scopePos, false),
+        };
+    }
+
+    public isFingerprintValid(fp: EvaluationContextFingerprint, scopePos: number): boolean {
+        if (fp.contextEpoch === this._contextEpoch) {
+            return true;
+        }
+        return (
+            Math.abs(this.targetNeutralY - fp.targetNeutralY) < 1e-6 &&
+            this.getLastBreakPos() === fp.lastBreakPos &&
+            Math.abs(this.getPlannedDisplacementBefore(scopePos, false) - fp.plannedDispAtScope) < 1e-6
+        );
+    }
+
+    /** Garante registro base de entrada para reversão coerente mesmo sem transporte inicial. */
+    public ensureTableEntryTarget(tablePos: number): number {
+        const existing = this.tableEntries.get(tablePos);
+        if (existing) {
+            return existing.targetAfterEntry;
+        }
+        this.tableEntries.set(tablePos, {
+            tablePos,
+            kind: 'table_cell_start_transport',
+            targetBeforeEntry: this.targetNeutralY,
+            targetAfterEntry: this.targetNeutralY,
+            transportBreakPos: tablePos,
+        });
+        return this.targetNeutralY;
+    }
+
+    /** Incorpora quebra manual preservando atualização de `targetNeutralY` e época contextual. */
+    public incorporateManualBreak(decision: BreakDecision, nextTarget: number): void {
+        this.breaks.push(decision);
+        this.targetNeutralY = nextTarget;
+        this._contextEpoch++;
+    }
+
+    /** Incorpora atomicamente uma decisão estrutural e seus efeitos locais se o contexto permanecer válido. */
+    public incorporateBreak(spec: BreakIncorporationSpec): IncorporationResult {
+        if (!this.isFingerprintValid(spec.fingerprint, spec.scopePos)) {
+            return { applied: false, reason: 'stale_context' };
+        }
+
+        const priorTarget = this.targetNeutralY;
+        const difference = priorTarget - spec.breakNeutralY;
+        if (!Number.isFinite(difference)) {
+            return { applied: false, reason: 'invalid_numbers' };
+        }
+
+        const spaceLeft = spec.intrarowBoundary
+            ? spec.intrarowBoundary.record.spaceLeft
+            : Math.max(0, difference);
+        const effectiveDisplacement = spec.intrarowBoundary
+            ? spec.intrarowBoundary.record.disp
+            : (this.totalGapSize + spaceLeft);
+        const intermediate = priorTarget + this.usableHeight;
+        const nextTarget = intermediate - spaceLeft;
+
+        if (
+            !Number.isFinite(spaceLeft) ||
+            !Number.isFinite(effectiveDisplacement) ||
+            !Number.isFinite(intermediate) ||
+            !Number.isFinite(nextTarget)
+        ) {
+            return { applied: false, reason: 'invalid_numbers' };
+        }
+
+        spec.decision.effectiveDisplacement = effectiveDisplacement;
+        this.breaks.push(spec.decision);
+
+        if (spec.tableEntry) {
+            const prevEntry = this.tableEntries.get(spec.tableEntry.tablePos);
+            this.tableEntries.set(spec.tableEntry.tablePos, {
+                tablePos: spec.tableEntry.tablePos,
+                kind: spec.tableEntry.kind,
+                targetBeforeEntry: prevEntry ? prevEntry.targetBeforeEntry : priorTarget,
+                targetAfterEntry: nextTarget,
+                transportBreakPos: spec.decision.pos,
+            });
+        } else if (spec.intrarowBoundary) {
+            const { tablePos, tableEnd, cellCount, record } = spec.intrarowBoundary;
+            if (!this.tableEntries.has(tablePos)) {
+                this.tableEntries.set(tablePos, {
+                    tablePos,
+                    kind: 'table_cell_start_transport',
+                    targetBeforeEntry: priorTarget,
+                    targetAfterEntry: priorTarget,
+                    transportBreakPos: tablePos,
+                });
+            }
+            let coordMeta = this.intrarowTableMeta.get(tablePos);
+            if (!coordMeta) {
+                coordMeta = { tablePos, tableEnd, cellCount, boundaries: [] };
+                this.intrarowTableMeta.set(tablePos, coordMeta);
+            }
+            coordMeta.boundaries.push(record);
+        } else if (spec.intracellSplit) {
+            const { tablePos, tableEnd } = spec.intracellSplit;
+            if (!this.tableEntries.has(tablePos)) {
+                this.tableEntries.set(tablePos, {
+                    tablePos,
+                    kind: 'table_cell_start_transport',
+                    targetBeforeEntry: priorTarget,
+                    targetAfterEntry: priorTarget,
+                    transportBreakPos: tablePos,
+                });
+            }
+            let meta = this.intraparTableBreakMeta.get(tablePos);
+            if (!meta) {
+                meta = { tableEnd, breaks: [] };
+                this.intraparTableBreakMeta.set(tablePos, meta);
+            }
+            meta.breaks.push({
+                pos: spec.decision.pos,
+                targetNeutralY: priorTarget,
+                spaceLeft,
+                disp: effectiveDisplacement,
+            });
+        }
+
+        this.targetNeutralY = nextTarget;
+        this._contextEpoch++;
+
+        return {
+            applied: true,
+            spaceLeft,
+            effectiveDisplacement,
+            nextTarget,
+        };
+    }
+
+    /**
+     * Reversão transacional por escopo explícito (`row_intrarow` para 1×N ou `cell_intrapar` para 1×1).
+     * Remove apenas quebras e metadados internos da tabela insuficiente, preservando eventuais
+     * prefixos anteriores e transporte válido de entrada e restaurando o `targetNeutralY` coerente.
+     */
+    public revertScope(scope: ReversalScopeSpec): ReversalResult {
+        const beforeCount = this.breaks.length;
+        const reasonTag = scope.kind === 'row_intrarow' ? 'table_row_intrapar_split' : 'table_cell_intrapar_split';
+
+        for (let bi = this.breaks.length - 1; bi >= 0; bi--) {
+            const b = this.breaks[bi];
+            if (b.pos > scope.tablePos && b.pos < scope.tableEnd && b.reasons.includes(reasonTag)) {
+                this.breaks.splice(bi, 1);
+            }
+        }
+
+        if (scope.kind === 'row_intrarow') {
+            this.intrarowTableMeta.delete(scope.tablePos);
+        } else {
+            this.intraparTableBreakMeta.delete(scope.tablePos);
+        }
+
+        let preservedEntryTransport = false;
+        const tEntry = this.tableEntries.get(scope.tablePos);
+        if (tEntry) {
+            preservedEntryTransport = this.breaks.some(
+                b =>
+                    b.pos === tEntry.transportBreakPos &&
+                    (b.reasons.includes('table_cell_start_transport') || b.reasons.includes('table_integral_transport'))
+            );
+            this.targetNeutralY = preservedEntryTransport ? tEntry.targetAfterEntry : tEntry.targetBeforeEntry;
+            if (!preservedEntryTransport) {
+                this.tableEntries.delete(scope.tablePos);
+            }
+        }
+
+        const revertedBreaksCount = beforeCount - this.breaks.length;
+        this._contextEpoch++;
+
+        return {
+            revertedBreaksCount,
+            preservedEntryTransport,
+            preservedPrefixCount: this.breaks.length,
+            restoredTarget: this.targetNeutralY,
+        };
+    }
+
+    public recordBlockedRegion(start: number, end: number): void {
+        this.blockedRegions.push({
+            start,
+            end,
+            targetNeutralY: this.targetNeutralY,
+            lastBreakPos: this.getLastBreakPos(),
+            plannedDispAtStart: this.getPlannedDisplacementBefore(start, false),
+            contextEpoch: this._contextEpoch,
+        });
+    }
+
+    public isRegionBlockedInCurrentContext(start: number, end?: number): boolean {
+        const lastBreak = this.getLastBreakPos();
+        const plannedAtStart = this.getPlannedDisplacementBefore(start, false);
+        return this.blockedRegions.some(r =>
+            r.start === start &&
+            (end === undefined || r.end === end) &&
+            Math.abs(r.targetNeutralY - this.targetNeutralY) < 0.01 &&
+            r.lastBreakPos === lastBreak &&
+            Math.abs(r.plannedDispAtStart - plannedAtStart) < 0.01
+        );
+    }
+
+    public getBlockedScanFloor(target: number, lastBreak: number): number {
+        const len = this.blockedRegions.length;
+        if (len === 0) return lastBreak;
+        let floor = lastBreak;
+        for (let i = 0; i < len; i++) {
+            const r = this.blockedRegions[i];
+            const plannedAtStart = this.getPlannedDisplacementBefore(r.start, false);
+            if (
+                Math.abs(r.targetNeutralY - target) < 0.01 &&
+                r.lastBreakPos === lastBreak &&
+                Math.abs(r.plannedDispAtStart - plannedAtStart) < 0.01 &&
+                r.end > floor
+            ) {
+                floor = r.end;
+            }
+        }
+        return floor;
+    }
+
+    /** Verifica correspondência estrita entre decisões aceitas (`breaks`) e metas/efeitos locais retidos. */
+    public assertMetadataCoherence(): void {
+        for (const [tablePos, meta] of this.intraparTableBreakMeta.entries()) {
+            for (const rec of meta.breaks) {
+                if (!this.breaks.some(b => b.pos === rec.pos && b.reasons.includes('table_cell_intrapar_split'))) {
+                    throw new Error(`PlanningContext: registro intracelular órfão em tablePos=${tablePos}, pos=${rec.pos}.`);
+                }
+            }
+        }
+        for (const [tablePos, meta] of this.intrarowTableMeta.entries()) {
+            for (const boundary of meta.boundaries) {
+                if (!this.breaks.some(b => b.pos === boundary.anchorPos && b.reasons.includes('table_row_intrapar_split'))) {
+                    throw new Error(`PlanningContext: registro intralinha órfão em tablePos=${tablePos}, anchorPos=${boundary.anchorPos}.`);
+                }
+            }
+        }
+    }
+}
+
