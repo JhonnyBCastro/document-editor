@@ -18,6 +18,11 @@
   white-space: pre-wrap;
 }
 
+.ProseMirror.document-editor-paginated td,
+.ProseMirror.document-editor-paginated th {
+  vertical-align: top;
+}
+
 /* FRAG-INTEGRATION-CAND-001: Acabamento visual mínimo para célula 1x1 fragmentada */
 .ProseMirror.document-editor-paginated td.document-fragmented-cell {
   border-color: transparent !important;
