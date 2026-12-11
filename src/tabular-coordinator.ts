@@ -41,6 +41,7 @@ export type FlatSingleRowEvaluationOutcome =
     | {
         kind: 'blocked';
         didRollback: boolean;
+        revertedBreaksCount: number;
         diagnosticMessage: string | null;
         blockStart: number;
         blockEnd: number;
@@ -108,6 +109,7 @@ export class TabularCoordinator {
             return {
                 kind: 'blocked',
                 didRollback: false,
+                revertedBreaksCount: 0,
                 diagnosticMessage: null,
                 blockStart: tableStart,
                 blockEnd: tableEnd,
@@ -155,6 +157,7 @@ export class TabularCoordinator {
         }
 
         let didRollback = false;
+        let revertedBreaksCount = 0;
         let diagnosticMessage: string | null = null;
         if (coordOutcome.status === 'limit_exceeded' || existingRowIntrapars > 0) {
             const rev = ctx.revertScope({
@@ -162,6 +165,7 @@ export class TabularCoordinator {
                 tablePos: tableStart,
                 tableEnd,
             });
+            revertedBreaksCount = rev.revertedBreaksCount;
             didRollback = rev.revertedBreaksCount > 0 || coordOutcome.status === 'limit_exceeded';
             if (coordOutcome.status === 'limit_exceeded') {
                 diagnosticMessage = coordOutcome.message;
@@ -173,6 +177,7 @@ export class TabularCoordinator {
         return {
             kind: 'blocked',
             didRollback,
+            revertedBreaksCount,
             diagnosticMessage,
             blockStart: tableStart,
             blockEnd: tableEnd,
@@ -235,8 +240,10 @@ export class TabularCoordinator {
             }
 
             let overrideDiagMessage: string | null = null;
+            let cellRevertedCount = 0;
             if (outcome.status === 'limit_exceeded' || existingCellIntrapars > 0) {
-                ctx.revertScope({ kind: 'cell_intrapar', tablePos, tableEnd });
+                const cellRev = ctx.revertScope({ kind: 'cell_intrapar', tablePos, tableEnd });
+                cellRevertedCount = cellRev.revertedBreaksCount;
                 if (outcome.status === 'limit_exceeded') {
                     overrideDiagMessage = outcome.message;
                 }
@@ -252,6 +259,12 @@ export class TabularCoordinator {
                 });
             }
             ctx.recordBlockedRegion(tablePos, tableEnd);
+            ctx.recordRefusedUnitContinuity({
+                unitPos: tablePos,
+                unitEnd: tableEnd,
+                reason: overrideDiagMessage || initialDecision.code || 'ROWSPAN_GROUP_EXCEEDS_PAGE',
+                revertedInternalSplits: cellRevertedCount,
+            });
             if (atPendingManual) {
                 return { kind: 'manual_preemption', neutralY, atPendingManual: true, blockStart: tablePos, blockEnd: tableEnd };
             }
@@ -283,6 +296,12 @@ export class TabularCoordinator {
                 });
             }
             ctx.recordBlockedRegion(flatEval.blockStart, flatEval.blockEnd);
+            ctx.recordRefusedUnitContinuity({
+                unitPos: flatEval.blockStart,
+                unitEnd: flatEval.blockEnd,
+                reason: flatEval.diagnosticMessage || initialDecision.code || 'ROWSPAN_GROUP_EXCEEDS_PAGE',
+                revertedInternalSplits: flatEval.revertedBreaksCount,
+            });
             if (atPendingManual) {
                 return {
                     kind: 'manual_preemption',
@@ -309,6 +328,12 @@ export class TabularCoordinator {
             });
         }
         ctx.recordBlockedRegion(tablePos, tableEnd);
+        ctx.recordRefusedUnitContinuity({
+            unitPos: tablePos,
+            unitEnd: tableEnd,
+            reason: initialDecision.code || 'TABLE_BLOCKED',
+            revertedInternalSplits: 0,
+        });
         if (atPendingManual) {
             return { kind: 'manual_preemption', neutralY, atPendingManual: true, blockStart: tablePos, blockEnd: tableEnd };
         }
@@ -397,7 +422,14 @@ export class TabularCoordinator {
                 message: blockedPolicyDecision.reasons.join(', '),
             });
             if (tablePos !== undefined && tableNode) {
-                ctx.recordBlockedRegion(tablePos, tablePos + tableNode.nodeSize);
+                const tEnd = tablePos + tableNode.nodeSize;
+                ctx.recordBlockedRegion(tablePos, tEnd);
+                ctx.recordRefusedUnitContinuity({
+                    unitPos: tablePos,
+                    unitEnd: tEnd,
+                    reason: blockedPolicyDecision.code || 'TABLE_INTRAROW_UNSUPPORTED',
+                    revertedInternalSplits: 0,
+                });
             }
         } else {
             diagnostics.push({
@@ -406,7 +438,14 @@ export class TabularCoordinator {
                 message: `Break decision at pos=${staleDecision.pos} e exactPos=${candidate.exactPos} sem tableRow admissível pelas políticas além de ${lastBreakPos}. Avançando sem fabricar quebra.`,
             });
             if (tablePos !== undefined && tableNode) {
-                ctx.recordBlockedRegion(Math.max(tablePos, lastBreakPos), tablePos + tableNode.nodeSize);
+                const tEnd = tablePos + tableNode.nodeSize;
+                ctx.recordBlockedRegion(Math.max(tablePos, lastBreakPos), tEnd);
+                ctx.recordRefusedUnitContinuity({
+                    unitPos: tablePos,
+                    unitEnd: tEnd,
+                    reason: staleDecision.code || 'TABLE_STALE_ADVANCE',
+                    revertedInternalSplits: 0,
+                });
             }
         }
 

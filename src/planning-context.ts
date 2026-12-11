@@ -40,6 +40,16 @@ export type BlockedRegionRecord = {
     contextEpoch: number;
 };
 
+export type RefusedUnitContinuityRecord = {
+    unitPos: number;
+    unitEnd: number;
+    reason: string;
+    revertedInternalSplits: number;
+    lastResumptionPos: number;
+    resumptionBreaksCount: number;
+    status: 'pending' | 'catchup_achieved' | 'insufficient_boundaries';
+};
+
 export type EvaluationContextFingerprint = {
     contextEpoch: number;
     targetNeutralY: number;
@@ -115,6 +125,7 @@ export class PlanningContext {
         boundaries: CoordinatedRowBoundaryRecord[];
     }>();
     public readonly blockedRegions: BlockedRegionRecord[] = [];
+    public readonly refusedUnitContinuities: RefusedUnitContinuityRecord[] = [];
 
     public targetNeutralY: number;
     private _contextEpoch = 0;
@@ -404,6 +415,61 @@ export class PlanningContext {
             }
         }
         return floor;
+    }
+
+    /** Registra unidade indivisível/recusada cuja ocupação residual pendente requer continuidade posterior admissível. */
+    public recordRefusedUnitContinuity(params: {
+        unitPos: number;
+        unitEnd: number;
+        reason: string;
+        revertedInternalSplits: number;
+    }): void {
+        const existing = this.refusedUnitContinuities.find(r => r.unitPos === params.unitPos);
+        if (existing) {
+            existing.unitEnd = params.unitEnd;
+            existing.reason = params.reason;
+            existing.revertedInternalSplits = params.revertedInternalSplits;
+            return;
+        }
+        this.refusedUnitContinuities.push({
+            unitPos: params.unitPos,
+            unitEnd: params.unitEnd,
+            reason: params.reason,
+            revertedInternalSplits: params.revertedInternalSplits,
+            lastResumptionPos: Math.max(params.unitEnd, this.getLastBreakPos()),
+            resumptionBreaksCount: 0,
+            status: 'pending',
+        });
+    }
+
+    public getActiveRefusedContinuityForPos(pos: number): RefusedUnitContinuityRecord | null {
+        for (let i = this.refusedUnitContinuities.length - 1; i >= 0; i--) {
+            const rec = this.refusedUnitContinuities[i];
+            if (rec.status === 'pending' && pos >= rec.unitEnd) {
+                return rec;
+            }
+        }
+        return null;
+    }
+
+    public onBreakIncorporatedAfterRefusal(breakPos: number, caughtUp: boolean): void {
+        for (let i = 0; i < this.refusedUnitContinuities.length; i++) {
+            const rec = this.refusedUnitContinuities[i];
+            if (rec.status === 'pending' && breakPos >= rec.unitEnd) {
+                rec.lastResumptionPos = Math.max(rec.lastResumptionPos, breakPos);
+                rec.resumptionBreaksCount += 1;
+                if (caughtUp) {
+                    rec.status = 'catchup_achieved';
+                }
+            }
+        }
+    }
+
+    public markRefusedContinuityInsufficient(unitPos: number): void {
+        const rec = this.refusedUnitContinuities.find(r => r.unitPos === unitPos);
+        if (rec && rec.status === 'pending') {
+            rec.status = 'insufficient_boundaries';
+        }
     }
 
     /** Verifica correspondência estrita entre decisões aceitas (`breaks`) e metas/efeitos locais retidos. */
