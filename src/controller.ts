@@ -838,6 +838,7 @@ export class PaginationController {
             const { isStale } = checkProgressRule(decision, breaks);
             if (!isStale) {
                 ctx.incorporateManualBreak(decision, nextTarget);
+                ctx.onBreakIncorporatedAfterRefusal(decision.pos, spaceLeft > 0);
                 pos = decision.pos;
                 nextManualIdx++;
                 return 'emitted';
@@ -876,6 +877,7 @@ export class PaginationController {
             const { isStale } = checkProgressRule(decision, breaks);
             if (!isStale) {
                 ctx.incorporateManualBreak(decision, nextTarget);
+                ctx.onBreakIncorporatedAfterRefusal(decision.pos, false);
                 pos = decision.pos;
                 nextManualIdx++;
                 return 'emitted';
@@ -1106,6 +1108,13 @@ export class PaginationController {
                   )
                 : null;
 
+            if (neutralY <= ctx.targetNeutralY && tableExitClosingPos === null) {
+                const caughtUpRefusal = ctx.getActiveRefusedContinuityForPos(coordsPos);
+                if (caughtUpRefusal) {
+                    ctx.onBreakIncorporatedAfterRefusal(coordsPos, true);
+                }
+            }
+
             if (neutralY > ctx.targetNeutralY || tableExitClosingPos !== null) {
                 const currentLastBreakPos = ctx.getLastBreakPos();
                 let resolvedExactPos = tableExitClosingPos ?? coordsPos;
@@ -1211,6 +1220,31 @@ export class PaginationController {
                             continue;
                         }
                         resolvedExactPos = floorAdvance;
+                    } else if (
+                        exactPos <= currentLastBreakPos &&
+                        exactNeutralY > ctx.targetNeutralY &&
+                        !atPendingManual
+                    ) {
+                        const activeRefusal = ctx.getActiveRefusedContinuityForPos(coordsPos);
+                        if (activeRefusal) {
+                            const nextPostRefusal = this.resolveNextAdmissiblePostRefusalBoundary(
+                                currentLastBreakPos,
+                                nextManualPos,
+                                docSize,
+                                ctx.targetNeutralY,
+                                visualLinesCache
+                            );
+                            if (nextPostRefusal.kind === 'candidate') {
+                                resolvedExactPos = nextPostRefusal.exactPos;
+                            } else if (nextPostRefusal.kind === 'hit_manual') {
+                                pos = Math.min(docSize, nextPostRefusal.manualPos);
+                                continue;
+                            } else {
+                                ctx.markRefusedContinuityInsufficient(activeRefusal.unitPos);
+                                pos = docSize;
+                                continue;
+                            }
+                        }
                     }
                 }
 
@@ -1846,6 +1880,7 @@ export class PaginationController {
                     pos = advanceSafelyWithoutSkippingManual(Math.max(pos + 1, decision.pos), SCAN_STRIDE);
                     continue;
                 }
+                ctx.onBreakIncorporatedAfterRefusal(decision.pos, incResult.spaceLeft > 0);
 
                 // MF-P03: If automatic break landed exactly at nextManualPos (coincident boundary),
                 // keep pos at nextManualPos so the next iteration processes the pending manual break
@@ -2303,6 +2338,182 @@ export class PaginationController {
         return null;
     }
 
+    private getCellVerticalAlignCompensation(cellDom: HTMLElement | null): number {
+        if (!cellDom || cellDom.classList.contains('document-fragmented-cell')) return 0;
+        const cs = window.getComputedStyle(cellDom);
+        if (cs.verticalAlign === 'top') return 0;
+
+        let firstContentEl: HTMLElement | null = null;
+        for (let i = 0; i < cellDom.children.length; i++) {
+            const ch = cellDom.children[i] as HTMLElement;
+            if (
+                ch.classList.contains('page-break-widget') ||
+                ch.classList.contains('document-cell-fragment-overlay')
+            ) {
+                continue;
+            }
+            firstContentEl = ch;
+            break;
+        }
+        if (!firstContentEl) return 0;
+
+        const tdRect = cellDom.getBoundingClientRect();
+        const childRect = firstContentEl.getBoundingClientRect();
+        if (!Number.isFinite(tdRect.top) || !Number.isFinite(childRect.top)) return 0;
+
+        const tableEl = cellDom.closest('table');
+        const collapse = tableEl ? window.getComputedStyle(tableEl).borderCollapse === 'collapse' : false;
+        const rawBorderTop = parseFloat(cs.borderTopWidth) || 0;
+        const borderTop = collapse ? rawBorderTop * 0.5 : rawBorderTop;
+        const padTop = parseFloat(cs.paddingTop) || 0;
+        const marginTop = parseFloat(window.getComputedStyle(firstContentEl).marginTop) || 0;
+        const expectedTop = tdRect.top + borderTop + padTop + marginTop;
+        return Math.max(0, childRect.top - expectedTop);
+    }
+
+    private resolveNextAdmissiblePostRefusalBoundary(
+        minPosExclusive: number,
+        nextManualPos: number,
+        docSize: number,
+        targetNeutralY: number,
+        visualLinesCache: Map<HTMLElement, DOMRect[]>
+    ):
+        | { kind: 'candidate'; exactPos: number }
+        | { kind: 'hit_manual'; manualPos: number }
+        | { kind: 'insufficient_exhausted' } {
+        const doc = this.view.state.doc;
+        const limitPos = nextManualPos !== Infinity ? Math.min(docSize, nextManualPos) : docSize;
+        let cursor = 0;
+
+        for (let ci = 0; ci < doc.childCount; ci++) {
+            const child = doc.child(ci);
+            const nodePos = cursor;
+            const nodeEnd = cursor + child.nodeSize;
+            cursor = nodeEnd;
+
+            if (nodeEnd <= minPosExclusive) {
+                continue;
+            }
+            if (nextManualPos !== Infinity && nodePos >= nextManualPos) {
+                return { kind: 'hit_manual', manualPos: nextManualPos };
+            }
+            if (nodePos >= limitPos) {
+                break;
+            }
+
+            if (child.type.name === this.manualBreakNodeName) {
+                return { kind: 'hit_manual', manualPos: nodePos };
+            }
+
+            if (child.type.name === 'table') {
+                if (nodePos > minPosExclusive) {
+                    return { kind: 'candidate', exactPos: Math.min(limitPos, nodePos + 1) };
+                }
+                continue;
+            }
+
+            // Não gerar quebra automática apenas para empurrar parágrafo final vazio no fim do documento
+            if (child.type.name === 'paragraph' && child.content.size === 0 && nodeEnd === docSize) {
+                continue;
+            }
+
+            const blockStart = nodePos + 1;
+            const blockEnd = nodeEnd - 1;
+            if (nodePos > minPosExclusive && blockStart > minPosExclusive) {
+                const testCand: BreakCandidate = {
+                    kind: 'linear',
+                    exactPos: blockStart,
+                    naturalPos: blockStart,
+                    targetNeutralY,
+                    isParagraph: child.type.name === 'paragraph',
+                    blockStart,
+                    blockEnd,
+                    lines: [],
+                    naturalLineIndex: 0,
+                    hasHeadingBefore: false,
+                    headingPos: -1,
+                    headingNode: null,
+                    lastBreakPos: minPosExclusive,
+                };
+                const rawBlockDom = this.view.nodeDOM(nodePos);
+                if (rawBlockDom && rawBlockDom.nodeType === 1) {
+                    testCand.dom = rawBlockDom as HTMLElement;
+                }
+                const probeDecision = evaluateLinearPolicies(testCand, this.view, this.layout);
+                if (probeDecision.status === 'accepted' && probeDecision.pos > minPosExclusive && probeDecision.pos < limitPos) {
+                    return { kind: 'candidate', exactPos: blockStart };
+                }
+            }
+
+            // Se o bloco já começou <= minPosExclusive (ou teve K=0 puxado para trás), só avança se possuir linha interna admissível pelas políticas
+            if (child.isTextblock) {
+                const rawDom = this.view.nodeDOM(nodePos) || this.view.nodeDOM(blockStart);
+                const blockDom = rawDom ? (rawDom.nodeType === 1 ? rawDom : rawDom.parentElement) as HTMLElement | null : null;
+                if (blockDom) {
+                    let lines = visualLinesCache.get(blockDom) || [];
+                    if (lines.length === 0 && !visualLinesCache.has(blockDom)) {
+                        lines = getVisualLines(blockDom).map(l => new DOMRect(
+                            Math.min(...l.rects.map(r => r.left)),
+                            l.top,
+                            Math.max(...l.rects.map(r => r.right)) - Math.min(...l.rects.map(r => r.left)),
+                            l.bottom - l.top
+                        ));
+                        visualLinesCache.set(blockDom, lines);
+                    }
+                    for (let li = 1; li < lines.length; li++) {
+                        const linePos = resolveBlockLinePosition(
+                            {
+                                kind: 'linear',
+                                exactPos: blockStart,
+                                naturalPos: blockStart,
+                                targetNeutralY,
+                                isParagraph: child.type.name === 'paragraph',
+                                blockStart,
+                                blockEnd,
+                                dom: blockDom,
+                                lines,
+                                lastBreakPos: minPosExclusive,
+                            },
+                            li,
+                            this.view
+                        );
+                        if (linePos === null || linePos <= minPosExclusive || linePos >= limitPos) {
+                            continue;
+                        }
+                        const lineDecision = evaluateLinearPolicies(
+                            {
+                                kind: 'linear',
+                                exactPos: linePos,
+                                naturalPos: linePos,
+                                targetNeutralY,
+                                isParagraph: child.type.name === 'paragraph',
+                                blockStart,
+                                blockEnd,
+                                dom: blockDom,
+                                lines,
+                                naturalLineIndex: li,
+                                hasHeadingBefore: false,
+                                headingPos: -1,
+                                headingNode: null,
+                                lastBreakPos: minPosExclusive,
+                            },
+                            this.view,
+                            this.layout
+                        );
+                        if (lineDecision.status === 'accepted' && lineDecision.pos > minPosExclusive && lineDecision.pos < limitPos) {
+                            return { kind: 'candidate', exactPos: lineDecision.pos };
+                        }
+                    }
+                }
+            }
+        }
+
+        if (nextManualPos !== Infinity && nextManualPos >= minPosExclusive) {
+            return { kind: 'hit_manual', manualPos: nextManualPos };
+        }
+        return { kind: 'insufficient_exhausted' };
+    }
+
     private resolveCoordinatedIntrarowBreak(
         candidate: BreakCandidate,
         targetNeutralY: number,
@@ -2341,6 +2552,8 @@ export class PaginationController {
             let scanCellPos = tablePos + 2;
             for (let c = 0; c < rowNode.childCount; c++) {
                 const cellNode = rowNode.child(c);
+                const cellDom = this.view.nodeDOM(scanCellPos) as HTMLElement | null;
+                const vAlignComp = this.getCellVerticalAlignCompensation(cellDom);
                 const firstChild = cellNode.childCount > 0 ? cellNode.child(0) : null;
                 if (firstChild) {
                     const firstParaPos = scanCellPos + 1;
@@ -2349,16 +2562,16 @@ export class PaginationController {
                         const lines = firstChild.content.size === 0 ? [] : getVisualLines(paraDom);
                         if (lines.length > 0) {
                             const l0 = lines[0];
-                            if (l0.bottom > sheetBottomScreen + 0.5) {
+                            if ((l0.bottom - vAlignComp) > sheetBottomScreen + 0.5) {
                                 anyFirstUnitOverflows = true;
-                                firstOverflowBottom = l0.bottom;
+                                firstOverflowBottom = l0.bottom - vAlignComp;
                                 maxOverflowFirstHeight = Math.max(maxOverflowFirstHeight, l0.bottom - l0.top);
                             }
                         } else {
                             const pRect = paraDom.getBoundingClientRect();
-                            if (pRect.height > 0 && pRect.bottom > sheetBottomScreen + 0.5) {
+                            if (pRect.height > 0 && (pRect.bottom - vAlignComp) > sheetBottomScreen + 0.5) {
                                 anyFirstUnitOverflows = true;
-                                firstOverflowBottom = pRect.bottom;
+                                firstOverflowBottom = pRect.bottom - vAlignComp;
                                 maxOverflowFirstHeight = Math.max(maxOverflowFirstHeight, pRect.height);
                             }
                         }
@@ -2399,6 +2612,7 @@ export class PaginationController {
         for (let c = 0; c < rowNode.childCount; c++) {
             const cellNode = rowNode.child(c);
             const cellDom = this.view.nodeDOM(cellPos) as HTMLElement | null;
+            const vAlignComp = this.getCellVerticalAlignCompensation(cellDom);
             const prevBoundary = prevMeta && prevMeta.boundaries.length > 0
                 ? prevMeta.boundaries[prevMeta.boundaries.length - 1]
                 : null;
@@ -2463,10 +2677,12 @@ export class PaginationController {
                         if (lines.length === 0) {
                             const pRect = paraDom.getBoundingClientRect();
                             if (pRect.height > 0) {
-                                const pendingAdd = getPendingIntraDisp(childPos, pRect.top);
-                                const sub = getFutureDispForTop(pRect.top);
-                                const adjTop = pRect.top + pendingAdd - sub;
-                                const adjBottom = (pRect.bottom + extraBottom) + pendingAdd - sub;
+                                const rawTop = pRect.top - vAlignComp;
+                                const rawBottom = pRect.bottom - vAlignComp;
+                                const pendingAdd = getPendingIntraDisp(childPos, rawTop);
+                                const sub = getFutureDispForTop(rawTop);
+                                const adjTop = rawTop + pendingAdd - sub;
+                                const adjBottom = (rawBottom + extraBottom) + pendingAdd - sub;
                                 if (adjBottom > sheetBottomScreen + 0.5) {
                                     cellOverflowed = true;
                                     if (childIdx > 0 && childPos > minAllowedCellPos) {
@@ -2484,18 +2700,20 @@ export class PaginationController {
                             let firstOverflowIdx = -1;
                             for (let li = 0; li < lines.length; li++) {
                                 const l = lines[li];
+                                const rawTop = l.top - vAlignComp;
+                                const rawBottom = l.bottom - vAlignComp;
                                 if (
                                     existingRowIntrapars > 0 &&
                                     spacerInfos.length >= existingRowIntrapars &&
-                                    l.top < spacerInfos[existingRowIntrapars - 1].bottom - 1
+                                    rawTop < spacerInfos[existingRowIntrapars - 1].bottom - 1
                                 ) {
                                     lastFittingIdx = li;
                                     continue;
                                 }
-                                const pendingAdd = getPendingIntraDisp(childPos + 1, l.top);
-                                const sub = getFutureDispForTop(l.top);
+                                const pendingAdd = getPendingIntraDisp(childPos + 1, rawTop);
+                                const sub = getFutureDispForTop(rawTop);
                                 const effectiveExtra = li === lines.length - 1 ? extraBottom : 0;
-                                const adjBottom = (l.bottom + effectiveExtra) + pendingAdd - sub;
+                                const adjBottom = (rawBottom + effectiveExtra) + pendingAdd - sub;
                                 if (adjBottom <= sheetBottomScreen + 0.5) {
                                     lastFittingIdx = li;
                                 } else {
@@ -2507,12 +2725,13 @@ export class PaginationController {
                             if (firstOverflowIdx !== -1) {
                                 cellOverflowed = true;
                                 const overflowLine = lines[firstOverflowIdx];
+                                const rawOverflowTop = overflowLine.top - vAlignComp;
                                 const splitPos = lastFittingIdx === -1
                                     ? childPos
                                     : this.findFirstPosOnVisualLine(paraDom, overflowLine);
-                                const pendingAdd = getPendingIntraDisp(splitPos ?? childPos, overflowLine.top);
-                                const overflowSub = getFutureDispForTop(overflowLine.top);
-                                const overflowTopScreen = overflowLine.top + pendingAdd - overflowSub;
+                                const pendingAdd = getPendingIntraDisp(splitPos ?? childPos, rawOverflowTop);
+                                const overflowSub = getFutureDispForTop(rawOverflowTop);
+                                const overflowTopScreen = rawOverflowTop + pendingAdd - overflowSub;
 
                                 if (lastFittingIdx === -1) {
                                     if (childIdx > 0 && childPos > minAllowedCellPos) {
