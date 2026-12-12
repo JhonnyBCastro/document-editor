@@ -70,7 +70,7 @@ A reavaliação de layout adota um comparador canônico que ordena as decoraçõ
 
 ## Lifecycle, tabelas e impressão
 
-As decorações tabulares operam nas fronteiras de linhas reais; fragmentação dentro de uma linha/célula não é suportada genericamente. A existência dessas políticas no Core não torna os cenários tabulares disponíveis na Demo atual.
+Para tabelas multilinha (`>= 2` linhas), `tableHeader`, aninhadas ou com conteúdo não textual arbitrário, as decorações tabulares operam nas fronteiras de linhas reais (`tableRow`); fragmentação intralinha geral não é suportada. Existem no Core recortes delimitados de fragmentação intracelular (`1×1`) e coordenação intralinha textual (`1×N`) com até `2` fronteiras internas (`PlanningContext` e `TabularCoordinator` como mecanismos internos, sem nova API pública), além do posicionamento coordenado de `.document-editor-core-mount` em `z-index: 2` (acima das folhas da Presentation em `z-index: 1` e abaixo da camada visual/diagnóstica em `z-index: 10`). A existência dessas políticas no Core não torna os cenários tabulares disponíveis na Demo atual.
 
 A Presentation dispõe seus próprios elementos; na montagem manual, o consumidor destrói Editor e Presentation. O Core não monta ChromeLayer. A preparação de impressão altera temporariamente o layout e uma classe global em `document.body`, com lock; impressão composta e multi-instância continuam limitadas.
 
