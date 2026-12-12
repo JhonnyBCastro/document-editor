@@ -782,6 +782,9 @@ export function createDocumentEditor(options: DocumentEditorOptions): DocumentEd
 
     editorMount = document.createElement("div");
     editorMount.className = "document-editor-core-mount";
+    // Keep the editable mount positioned above presentation sheets (z-index: 1) and below debug overlay (z-index: 10).
+    editorMount.style.position = "relative";
+    editorMount.style.zIndex = "2";
     editorMount.style.width = `${pageConfig.width}px`;
     editorMount.style.boxSizing = "border-box";
     wrapper.appendChild(editorMount);
