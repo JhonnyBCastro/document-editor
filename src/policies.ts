@@ -776,10 +776,45 @@ export function evaluateTablePolicies(candidate: BreakCandidate, view: EditorVie
         currentRow++;
     }
     
-    let rowEndPos = breakPos + tableNode.child(safeRow).nodeSize;
+    const safeRowNode = tableNode.child(safeRow);
+    let rowEndPos = breakPos + safeRowNode.nodeSize;
+    const rowDom = view.nodeDOM(breakPos) as HTMLElement | null;
+    const hasRealCssLayout = Boolean(rowDom && rowDom.nodeType === 1 && typeof rowDom.offsetHeight === 'number' && rowDom.offsetHeight > 0);
+    const hasInstanceRectMock = Boolean(rowDom && rowDom.nodeType === 1 && Object.prototype.hasOwnProperty.call(rowDom, 'getBoundingClientRect'));
+    const rawAppliedRowGap = (rowDom && rowDom.nodeType === 1 && rowDom.classList?.contains('page-break-row'))
+        ? parseFloat(rowDom.getAttribute('data-displacement') || '0')
+        : 0;
+    const appliedRowGap = (hasRealCssLayout && Number.isFinite(rawAppliedRowGap) && rawAppliedRowGap > 0)
+        ? rawAppliedRowGap
+        : 0;
+
     let rowTopCoords = view.coordsAtPos(breakPos);
     let rowBottomCoords = view.coordsAtPos(rowEndPos - 1);
-    let rowHeight = rowBottomCoords.bottom - rowTopCoords.top;
+    let minRowTop = rowTopCoords.top + appliedRowGap;
+    let maxRowBottom = rowBottomCoords.bottom;
+    let scanCellPos = breakPos + 1;
+    for (let c = 0; c < safeRowNode.childCount; c++) {
+        const cellNode = safeRowNode.child(c);
+        const cellFirst = Math.min(rowEndPos - 1, scanCellPos + 1);
+        const cellLast = Math.max(cellFirst, scanCellPos + cellNode.nodeSize - 2);
+        const cBot = view.coordsAtPos(cellLast);
+        if (typeof cBot.bottom === 'number' && Number.isFinite(cBot.bottom) && (cBot.top !== 0 || cBot.bottom !== 0)) {
+            maxRowBottom = Math.max(maxRowBottom, cBot.bottom);
+        }
+        scanCellPos += cellNode.nodeSize;
+    }
+    let rowHeight = maxRowBottom - minRowTop;
+    if (rowDom && rowDom.nodeType === 1 && (hasRealCssLayout || hasInstanceRectMock)) {
+        if (hasRealCssLayout) {
+            rowHeight = Math.max(rowHeight, rowDom.offsetHeight - appliedRowGap);
+        }
+        if (typeof rowDom.getBoundingClientRect === 'function') {
+            const rRect = rowDom.getBoundingClientRect();
+            if (rRect.height > 0 && Number.isFinite(rRect.height)) {
+                rowHeight = Math.max(rowHeight, rRect.height - appliedRowGap);
+            }
+        }
+    }
     
     if (rowHeight > usableHeight) {
         return {
