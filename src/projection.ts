@@ -1,9 +1,13 @@
 // src/pagination/projection.ts
 import { BreakDecision, LayoutConfig, PageProjection } from './types';
 
-export function calculatePageProjections(breaks: BreakDecision[], layout: LayoutConfig): PageProjection[] {
+export function calculatePageProjections(
+    breaks: BreakDecision[],
+    layout: LayoutConfig,
+    minPageCount = 0
+): PageProjection[] {
     const pageProjections: PageProjection[] = [];
-    const totalPages = breaks.length + 1;
+    const totalPages = Math.max(breaks.length + 1, minPageCount);
     
     for (let i = 0; i < totalPages; i++) {
         // Physical invariants from EXP-030

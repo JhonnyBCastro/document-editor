@@ -817,10 +817,30 @@ export class PaginationController {
                 console.error(`PaginationController: diferença T-n não-finita em quebra manual (pos=${nextManualPos}). Abortando rodada.`);
                 return 'fatal';
             }
-            const spaceLeft = Math.max(0, difference);
+            const naturalSpaceLeft = Math.max(0, difference);
+            let spaceLeft = naturalSpaceLeft;
+            if (
+                difference < -0.5 &&
+                nextManualPos !== Infinity &&
+                ctx.refusedUnitContinuities.some(r => nextManualPos >= r.unitEnd)
+            ) {
+                const plannedDispBeforeManual = ctx.getPlannedDisplacementBefore(nextManualPos, false);
+                const manualScreenTop = manualNeutralY + plannedDispBeforeManual;
+                const sheetStride = usableHeight + totalGapSize;
+                if (sheetStride > 0 && Number.isFinite(manualScreenTop)) {
+                    const physSheetIdx = Math.floor((manualScreenTop - startY) / sheetStride);
+                    if (physSheetIdx > breaks.length) {
+                        const physUTop = startY + physSheetIdx * sheetStride;
+                        const physUBot = physUTop + usableHeight;
+                        if (manualScreenTop >= physUTop - 0.5 && manualScreenTop <= physUBot + 0.5) {
+                            spaceLeft = Math.max(0, physUBot - manualScreenTop);
+                        }
+                    }
+                }
+            }
             const effectiveDisplacement = totalGapSize + spaceLeft;
             const intermediate = ctx.targetNeutralY + usableHeight;
-            const nextTarget = intermediate - spaceLeft;
+            const nextTarget = intermediate - naturalSpaceLeft;
 
             if (!Number.isFinite(spaceLeft) || !Number.isFinite(effectiveDisplacement) || !Number.isFinite(intermediate) || !Number.isFinite(nextTarget)) {
                 console.error(`PaginationController: derivação não-finita em quebra manual (pos=${nextManualPos}). Abortando rodada.`);
@@ -840,7 +860,7 @@ export class PaginationController {
             const { isStale } = checkProgressRule(decision, breaks);
             if (!isStale) {
                 ctx.incorporateManualBreak(decision, nextTarget);
-                ctx.onBreakIncorporatedAfterRefusal(decision.pos, spaceLeft > 0);
+                ctx.onBreakIncorporatedAfterRefusal(decision.pos, naturalSpaceLeft > 0);
                 pos = decision.pos;
                 nextManualIdx++;
                 return 'emitted';
@@ -1822,7 +1842,7 @@ export class PaginationController {
                 let dispBefore = getCumulativeDisplacement(measuredBeforePos);
                 let installedBlockDisp = 0;
                 if (
-                    (candidate.kind === 'linear' && candidate.lines && candidate.lines.length > 0) ||
+                    (candidate.kind === 'linear' && ((candidate.lines && candidate.lines.length > 0) || decision.pos === candidate.blockStart)) ||
                     (isIntraparSplit && !isIntracellInterblock)
                 ) {
                     const installedAtSamePos = currentStructural.find(
@@ -1903,21 +1923,26 @@ export class PaginationController {
                             const elemHeight = Math.max(0, (domRect.bottom - domRect.top) - installedBlockDisp);
                             const elemBottom = screenTop + elemHeight;
                             const projectedStart = screenTop + totalGapSize;
+                            const projectedEnd = projectedStart + elemHeight;
+                            const curRes = this.view.state.doc.resolve(decision.pos);
+                            const afterBlockPos = curRes.parent.isTextblock
+                                ? curRes.after(curRes.depth)
+                                : Math.min(docSize, decision.pos + 1);
+                            const postRefusalActive = ctx.getActiveRefusedContinuityForPos(decision.pos) !== null;
+                            const crossesBottomIntoGap = postRefusalActive
+                                ? projectedEnd > uBot + 0.5
+                                : projectedStart > uBot + 0.5;
                             if (
                                 screenTop >= uTop - 0.5 &&
                                 screenTop < uBot - 0.5 &&
                                 elemBottom <= uBot + 0.5 &&
-                                projectedStart > uBot + 0.5 &&
+                                crossesBottomIntoGap &&
                                 projectedStart < nextUTop - 0.5
                             ) {
-                                const curRes = this.view.state.doc.resolve(decision.pos);
-                                const afterBlockPos = curRes.parent.isTextblock
-                                    ? curRes.after(curRes.depth)
-                                    : Math.min(docSize, decision.pos + 1);
-                                if (
-                                    afterBlockPos < docSize &&
-                                    (nextManualPos === Infinity || afterBlockPos < nextManualPos)
-                                ) {
+                                const allowsTerminalOrPreManual = postRefusalActive
+                                    ? (afterBlockPos <= docSize && (nextManualPos === Infinity || afterBlockPos <= nextManualPos))
+                                    : (afterBlockPos < docSize && (nextManualPos === Infinity || afterBlockPos < nextManualPos));
+                                if (allowsTerminalOrPreManual) {
                                     blockedRegionStart = candidate.blockStart;
                                     blockedRegionEnd = afterBlockPos;
                                     ctx.recordBlockedRegion(blockedRegionStart, blockedRegionEnd);
@@ -2110,7 +2135,15 @@ export class PaginationController {
             this.setInternalConvergenceState(true, false, this.currentCyclePasses || 1);
         }
 
-        const projections = calculatePageProjections(breaks, this.layout);
+        const minPostRefusalPages = this.computePostRefusalMinPageCount(
+            ctx,
+            docSize,
+            startY,
+            usableHeight,
+            totalGapSize,
+            visualLinesCache
+        );
+        const projections = calculatePageProjections(breaks, this.layout, minPostRefusalPages);
 
         const snapshot: LayoutSnapshot = {
             revision: this.revision,
@@ -3602,5 +3635,118 @@ export class PaginationController {
         }
 
         return { decorations, signature: sigParts.join('||') };
+    }
+
+    /**
+     * Em contexto pós-recusa tabular, identifica o maior índice de folha física cuja área útil
+     * acomoda integralmente conteúdo posterior admissível, para assegurar sua representação sem
+     * alterar o alvo do planejador (`RET-01.1`) nem criar capacidade virtual.
+     */
+    private computePostRefusalMinPageCount(
+        ctx: PlanningContext,
+        docSize: number,
+        startY: number,
+        usableHeight: number,
+        totalGapSize: number,
+        visualLinesCache: Map<HTMLElement, DOMRect[]>
+    ): number {
+        if (ctx.refusedUnitContinuities.length === 0) return 0;
+        const sheetStride = usableHeight + totalGapSize;
+        if (sheetStride <= 0 || !Number.isFinite(sheetStride)) return 0;
+
+        let minRefusedEnd = Infinity;
+        for (const rec of ctx.refusedUnitContinuities) {
+            if (rec.unitEnd < minRefusedEnd) minRefusedEnd = rec.unitEnd;
+        }
+        if (!Number.isFinite(minRefusedEnd) || minRefusedEnd >= docSize) return 0;
+
+        const doc = this.view.state.doc;
+        let maxAdmissibleSheetIdx = -1;
+
+        const recordIfFitsSheet = (screenTop: number, screenBottom: number): void => {
+            if (!Number.isFinite(screenTop) || !Number.isFinite(screenBottom) || screenBottom <= screenTop) {
+                return;
+            }
+            const sheetIdx = Math.floor((screenBottom - startY) / sheetStride);
+            if (sheetIdx < 0) return;
+            const uTop = startY + sheetIdx * sheetStride;
+            const uBot = uTop + usableHeight;
+            if (screenTop >= uTop - 0.5 && screenBottom <= uBot + 0.5) {
+                if (sheetIdx > maxAdmissibleSheetIdx) {
+                    maxAdmissibleSheetIdx = sheetIdx;
+                }
+            }
+        };
+
+        let cursor = 0;
+        for (let ci = 0; ci < doc.childCount; ci++) {
+            const child = doc.child(ci);
+            const nodePos = cursor;
+            const nodeEnd = cursor + child.nodeSize;
+            cursor = nodeEnd;
+
+            if (nodeEnd <= minRefusedEnd) continue;
+            if (child.type.name === this.manualBreakNodeName) continue;
+            if (child.type.name === 'paragraph' && child.content.size === 0 && nodeEnd === docSize) continue;
+
+            if (child.type.name === 'table') {
+                let rowCursor = nodePos + 1;
+                for (let ri = 0; ri < child.childCount; ri++) {
+                    const rowChild = child.child(ri);
+                    const rowEnd = rowCursor + rowChild.nodeSize;
+                    if (rowCursor >= minRefusedEnd) {
+                        const rawRowDom = this.view.nodeDOM(rowCursor);
+                        if (rawRowDom && rawRowDom.nodeType === 1) {
+                            const rRect = (rawRowDom as HTMLElement).getBoundingClientRect();
+                            if (rRect.bottom > rRect.top) {
+                                recordIfFitsSheet(
+                                    ctx.domYToPlannedScreenY(rRect.top, rowCursor, false),
+                                    ctx.domYToPlannedScreenY(rRect.bottom, rowEnd, false)
+                                );
+                            }
+                        }
+                    }
+                    rowCursor = rowEnd;
+                }
+                continue;
+            }
+
+            if (nodePos < minRefusedEnd) continue;
+            const rawDom = this.view.nodeDOM(nodePos);
+            if (!rawDom || rawDom.nodeType !== 1) continue;
+            const el = rawDom as HTMLElement;
+
+            if (child.isTextblock && child.content.size > 0) {
+                let lines = visualLinesCache.get(el);
+                if (!lines) {
+                    lines = getVisualLines(el).map(l => new DOMRect(
+                        Math.min(...l.rects.map(r => r.left)),
+                        l.top,
+                        Math.max(...l.rects.map(r => r.right)) - Math.min(...l.rects.map(r => r.left)),
+                        l.bottom - l.top
+                    ));
+                    visualLinesCache.set(el, lines);
+                }
+                if (lines.length > 0) {
+                    for (const line of lines) {
+                        recordIfFitsSheet(
+                            ctx.domYToPlannedScreenY(line.top, nodePos + 1, true),
+                            ctx.domYToPlannedScreenY(line.bottom, nodePos + 1, true)
+                        );
+                    }
+                    continue;
+                }
+            }
+
+            const rect = el.getBoundingClientRect();
+            if (rect.bottom > rect.top) {
+                recordIfFitsSheet(
+                    ctx.domYToPlannedScreenY(rect.top, nodePos, false),
+                    ctx.domYToPlannedScreenY(rect.bottom, nodeEnd, false)
+                );
+            }
+        }
+
+        return maxAdmissibleSheetIdx >= 0 ? maxAdmissibleSheetIdx + 1 : 0;
     }
 }
