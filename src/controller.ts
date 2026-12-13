@@ -822,7 +822,7 @@ export class PaginationController {
             if (
                 difference < -0.5 &&
                 nextManualPos !== Infinity &&
-                ctx.refusedUnitContinuities.some(r => nextManualPos >= r.unitEnd)
+                ctx.refusedUnitContinuities.some(r => r.status === 'pending' && nextManualPos >= r.unitEnd)
             ) {
                 const plannedDispBeforeManual = ctx.getPlannedDisplacementBefore(nextManualPos, false);
                 const manualScreenTop = manualNeutralY + plannedDispBeforeManual;
@@ -840,7 +840,7 @@ export class PaginationController {
             }
             const effectiveDisplacement = totalGapSize + spaceLeft;
             const intermediate = ctx.targetNeutralY + usableHeight;
-            const nextTarget = intermediate - naturalSpaceLeft;
+            const nextTarget = intermediate - spaceLeft;
 
             if (!Number.isFinite(spaceLeft) || !Number.isFinite(effectiveDisplacement) || !Number.isFinite(intermediate) || !Number.isFinite(nextTarget)) {
                 console.error(`PaginationController: derivação não-finita em quebra manual (pos=${nextManualPos}). Abortando rodada.`);
@@ -1841,8 +1841,11 @@ export class PaginationController {
                 }
                 let dispBefore = getCumulativeDisplacement(measuredBeforePos);
                 let installedBlockDisp = 0;
+                const isPostRefusalBlockStart =
+                    decision.pos === candidate.blockStart &&
+                    ctx.refusedUnitContinuities.some(r => r.status !== 'catchup_achieved' && decision.pos >= r.unitEnd);
                 if (
-                    (candidate.kind === 'linear' && ((candidate.lines && candidate.lines.length > 0) || decision.pos === candidate.blockStart)) ||
+                    (candidate.kind === 'linear' && ((candidate.lines && candidate.lines.length > 0) || isPostRefusalBlockStart)) ||
                     (isIntraparSplit && !isIntracellInterblock)
                 ) {
                     const installedAtSamePos = currentStructural.find(
@@ -3650,15 +3653,19 @@ export class PaginationController {
         totalGapSize: number,
         visualLinesCache: Map<HTMLElement, DOMRect[]>
     ): number {
-        if (ctx.refusedUnitContinuities.length === 0) return 0;
+        const activeContinuities = ctx.refusedUnitContinuities.filter(r => r.status !== 'catchup_achieved');
+        if (activeContinuities.length === 0) return 0;
         const sheetStride = usableHeight + totalGapSize;
         if (sheetStride <= 0 || !Number.isFinite(sheetStride)) return 0;
 
         let minRefusedEnd = Infinity;
-        for (const rec of ctx.refusedUnitContinuities) {
+        for (const rec of activeContinuities) {
             if (rec.unitEnd < minRefusedEnd) minRefusedEnd = rec.unitEnd;
         }
         if (!Number.isFinite(minRefusedEnd) || minRefusedEnd >= docSize) return 0;
+
+        const isInsideActiveRefusedUnit = (pos: number): boolean =>
+            activeContinuities.some(r => pos >= r.unitPos && pos < r.unitEnd);
 
         const doc = this.view.state.doc;
         let maxAdmissibleSheetIdx = -1;
@@ -3694,7 +3701,7 @@ export class PaginationController {
                 for (let ri = 0; ri < child.childCount; ri++) {
                     const rowChild = child.child(ri);
                     const rowEnd = rowCursor + rowChild.nodeSize;
-                    if (rowCursor >= minRefusedEnd) {
+                    if (rowCursor >= minRefusedEnd && !isInsideActiveRefusedUnit(rowCursor)) {
                         const rawRowDom = this.view.nodeDOM(rowCursor);
                         if (rawRowDom && rawRowDom.nodeType === 1) {
                             const rRect = (rawRowDom as HTMLElement).getBoundingClientRect();
@@ -3711,7 +3718,7 @@ export class PaginationController {
                 continue;
             }
 
-            if (nodePos < minRefusedEnd) continue;
+            if (nodePos < minRefusedEnd || isInsideActiveRefusedUnit(nodePos)) continue;
             const rawDom = this.view.nodeDOM(nodePos);
             if (!rawDom || rawDom.nodeType !== 1) continue;
             const el = rawDom as HTMLElement;
@@ -3747,6 +3754,7 @@ export class PaginationController {
             }
         }
 
-        return maxAdmissibleSheetIdx >= 0 ? maxAdmissibleSheetIdx + 1 : 0;
+        const requiredPages = maxAdmissibleSheetIdx >= 0 ? maxAdmissibleSheetIdx + 1 : 0;
+        return requiredPages > ctx.breaks.length + 1 ? requiredPages : 0;
     }
 }
