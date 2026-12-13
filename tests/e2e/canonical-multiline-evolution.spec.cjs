@@ -1181,7 +1181,8 @@ async function moveCaretAndVerify(page, targetPos, keys) {
     assert.strictEqual(aTerm01.perRowAudit[0].frameCount, 3);
     assert(aTerm01.perRowAudit[0].maxRowAlignDelta <= 1.0);
     assert.strictEqual(aTerm01.perRowAudit[1].frameCount, 0);
-    assert.strictEqual(aTerm01.perRowAudit[1].cells.every(c => !c.hasFragmentedClass && c.spacers === 0), true);
+    assert.strictEqual(aTerm01.perRowAudit[1].hasRowBreakClass, false);
+    assert.strictEqual(aTerm01.perRowAudit[1].cells.every(c => !c.hasFragmentedClass && c.spacers === 0 && c.overlayFragmentsAttr === 0), true);
     assert.strictEqual(aTerm01.nonExcludedOutOfBoundsLines, 0);
     assert.strictEqual(aTerm01.postTable.outOfBounds, 0, `TERM-01 postTable fora: ${aTerm01.postTable.outOfBounds}`);
     assert(sTerm01.breaks.every(b => b.effectiveDisplacement >= 220));
@@ -1218,6 +1219,8 @@ async function moveCaretAndVerify(page, targetPos, keys) {
     assert.strictEqual(aTerm02.perRowAudit[0].frameCount, 3);
     assert(aTerm02.perRowAudit[0].maxRowAlignDelta <= 1.0);
     assert.strictEqual(aTerm02.perRowAudit[1].frameCount, 0);
+    assert.strictEqual(aTerm02.perRowAudit[1].hasRowBreakClass, false);
+    assert.strictEqual(aTerm02.perRowAudit[1].cells.every(c => !c.hasFragmentedClass && c.spacers === 0 && c.overlayFragmentsAttr === 0), true);
     assert.strictEqual(aTerm02.nonExcludedOutOfBoundsLines, 0);
     assert.strictEqual(aTerm02.postTable.outOfBounds, 0, `TERM-02 postTable fora: ${aTerm02.postTable.outOfBounds}`);
     assert(sTerm02.breaks.some(b => b.origin === 'manual' && b.renderer === 'manual-spacer' && b.effectiveDisplacement >= 220));
@@ -1235,6 +1238,190 @@ async function moveCaretAndVerify(page, targetPos, keys) {
       breaks: sTerm02.breaks.map(b => ({ pos: b.pos, renderer: b.renderer, origin: b.origin, reasons: b.reasons, disp: b.effectiveDisplacement })),
       diagnostics: sTerm02.diagnostics.map(d => ({ code: d.code, pos: d.pos })),
       postTable: aTerm02.postTable,
+    };
+
+    // =========================================================================
+    // SCOPE-01A: TERM-02 com fluxo longo após manual (24 parágrafos) + 2a quebra manual
+    // Verifica nextTarget = intermediate - spaceLeft (zero deriva +60.25px / zero vazamento em S6)
+    // =========================================================================
+    const docTerm02Long = {
+      type: 'doc',
+      content: [
+        deepClone(baseOver.content[0]),
+        { type: 'paragraph', content: [{ type: 'text', text: 'Parágrafo posterior 1' }] },
+        { type: 'paragraph', content: [{ type: 'text', text: 'Parágrafo posterior 2' }] },
+        { type: 'pageBreak' },
+        ...Array.from({ length: 24 }, (_, i) => ({ type: 'paragraph', content: [{ type: 'text', text: `Pós-manual ${i + 1}` }] })),
+        { type: 'pageBreak' },
+        { type: 'paragraph', content: [{ type: 'text', text: 'Após 2a quebra manual' }] },
+      ],
+    };
+    const sTerm02Long = await settleDoc(page, docTerm02Long);
+    const aTerm02Long = await auditMultiRowLayout2D(page, { excludeRowIndices: [1] });
+    assert.strictEqual(sTerm02Long.diagnostics.filter(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED').length, 1);
+    assert.strictEqual(sTerm02Long.diagnostics.filter(d => d.code === 'STALE_BREAK').length, 0);
+    assert.strictEqual(sTerm02Long.diagnostics.filter(d => d.code === 'LAYOUT_CONVERGENCE_LIMIT').length, 0);
+    assert.strictEqual(sTerm02Long.pages.length, 9);
+    assert.strictEqual(aTerm02Long.sheetsCount, 9);
+    assert.strictEqual(aTerm02Long.nonExcludedOutOfBoundsLines, 0);
+    assert.strictEqual(aTerm02Long.postTable.outOfBounds, 0, `TERM02_long_after_manual postTable fora: ${aTerm02Long.postTable.outOfBounds}`);
+    const lastAfter2ndManual = aTerm02Long.postTable.details[aTerm02Long.postTable.details.length - 1];
+    assert.strictEqual(lastAfter2ndManual.contained, true);
+    assert.strictEqual(lastAfter2ndManual.sheetIdx, 8);
+    assert(Math.abs(lastAfter2ndManual.pTop - 8784) <= 1.0, `Esperava 2a manual em 8784, obteve ${lastAfter2ndManual.pTop}`);
+    results.SCOPE_TERM02_long_after_manual = {
+      pages: sTerm02Long.pages.length,
+      sheetsDom: aTerm02Long.sheetsCount,
+      manualBreaks: sTerm02Long.breaks.filter(b => b.origin === 'manual').map(b => ({ pos: b.pos, disp: b.effectiveDisplacement })),
+      postOutOfBounds: aTerm02Long.postTable.outOfBounds,
+      secondManualTop: lastAfter2ndManual.pTop,
+      secondManualSheet: lastAfter2ndManual.sheetIdx,
+    };
+
+    // =========================================================================
+    // SCOPE-01B: Contraste sem recusa (ordinário + parágrafo vazio) -> breaks.length + 1 exato
+    // =========================================================================
+    const docOrdinaryEmpty = {
+      type: 'doc',
+      content: [
+        ...Array.from({ length: 24 }, (_, i) => ({ type: 'paragraph', content: [{ type: 'text', text: `Ord-${i + 1}` }] })),
+        { type: 'paragraph' },
+        { type: 'paragraph', content: [{ type: 'text', text: 'Ord-After-Empty' }] },
+      ],
+    };
+    const sOrdEmpty = await settleDoc(page, docOrdinaryEmpty);
+    const aOrdEmpty = await auditMultiRowLayout2D(page);
+    assert.strictEqual(sOrdEmpty.diagnostics.length, 0);
+    assert.strictEqual(sOrdEmpty.pages.length, sOrdEmpty.breaks.length + 1);
+    assert.strictEqual(aOrdEmpty.sheetsCount, sOrdEmpty.pages.length);
+    assert.strictEqual(aOrdEmpty.outOfBoundsLines, 0);
+    results.SCOPE_ordinary_empty_no_refusal = {
+      pages: sOrdEmpty.pages.length,
+      breaks: sOrdEmpty.breaks.map(b => ({ pos: b.pos, disp: b.effectiveDisplacement })),
+      outOfBounds: aOrdEmpty.outOfBoundsLines,
+    };
+
+    // =========================================================================
+    // SCOPE-01C: Recusa recuperada (catchup_achieved) -> projeção retorna a breaks.length + 1 e manual usa fórmula ordinária
+    // =========================================================================
+    const docCatchup = {
+      type: 'doc',
+      content: [
+        deepClone(baseOver.content[0]),
+        ...Array.from({ length: 24 }, (_, i) => ({ type: 'paragraph', content: [{ type: 'text', text: `Rec-${i + 1}` }] })),
+        { type: 'pageBreak' },
+        { type: 'paragraph', content: [{ type: 'text', text: 'Após manual pós-retomada' }] },
+      ],
+    };
+    const sCatchup = await settleDoc(page, docCatchup);
+    const aCatchup = await auditMultiRowLayout2D(page, { excludeRowIndices: [1] });
+    assert.strictEqual(sCatchup.diagnostics.filter(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED').length, 1);
+    assert.strictEqual(sCatchup.diagnostics.filter(d => d.code === 'STALE_BREAK').length, 0);
+    assert.strictEqual(sCatchup.pages.length, sCatchup.breaks.length + 1);
+    assert.strictEqual(aCatchup.nonExcludedOutOfBoundsLines, 0);
+    assert.strictEqual(aCatchup.postTable.outOfBounds, 0);
+    results.SCOPE_catchup_retired = {
+      pages: sCatchup.pages.length,
+      breaksCount: sCatchup.breaks.length,
+      postOutOfBounds: aCatchup.postTable.outOfBounds,
+    };
+
+    // =========================================================================
+    // SCOPE-01D: Recusas sucessivas (T1 recuperada via fluxo longo + T2 ativa terminal/pré-manual)
+    // =========================================================================
+    const makeRefusedTable = (tag) => ({
+      type: 'table',
+      content: [
+        {
+          type: 'tableRow',
+          content: [
+            { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: `${tag}-R0C0` }] }] },
+            { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: `${tag}-R0C1` }] }] },
+          ],
+        },
+        {
+          type: 'tableRow',
+          content: [
+            { type: 'tableCell', content: Array.from({ length: 140 }, (_, i) => ({ type: 'paragraph', content: [{ type: 'text', text: `${tag}-R1-${i + 1}` }] })) },
+            { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: `${tag}-R1C1` }] }] },
+          ],
+        },
+      ],
+    });
+    const docSuccessiveRef = {
+      type: 'doc',
+      content: [
+        makeRefusedTable('T1'),
+        ...Array.from({ length: 22 }, (_, i) => ({ type: 'paragraph', content: [{ type: 'text', text: `Entre-T1-T2-${i + 1}` }] })),
+        makeRefusedTable('T2'),
+        { type: 'paragraph', content: [{ type: 'text', text: 'Pós T2 1' }] },
+        { type: 'paragraph', content: [{ type: 'text', text: 'Pós T2 2' }] },
+        { type: 'pageBreak' },
+        { type: 'paragraph', content: [{ type: 'text', text: 'Manual após T2' }] },
+      ],
+    };
+    const sSuccRef = await settleDoc(page, docSuccessiveRef);
+    assert.strictEqual(sSuccRef.diagnostics.filter(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED').length, 2);
+    assert.strictEqual(sSuccRef.diagnostics.filter(d => d.code === 'STALE_BREAK').length, 0);
+    assert.strictEqual(sSuccRef.diagnostics.filter(d => d.code === 'LAYOUT_CONVERGENCE_LIMIT').length, 0);
+    const succTrailingCheck = await page.evaluate(() => {
+      const sheets = Array.from(document.querySelectorAll('.document-presentation-sheet')).map((s, idx) => {
+        const r = s.getBoundingClientRect();
+        return { idx, uTop: r.top + 96, uBot: r.bottom - 96 };
+      });
+      const ps = Array.from(document.querySelectorAll('.ProseMirror > p')).slice(-3).map(p => {
+        const r = document.createRange();
+        r.selectNodeContents(p.firstChild);
+        const lr = r.getClientRects()[0];
+        const hit = sheets.find(sh => lr.top >= sh.uTop - 0.5 && lr.bottom <= sh.uBot + 0.5);
+        return { text: p.textContent, sheetIdx: hit ? hit.idx : -1, top: Number(lr.top.toFixed(2)), bot: Number(lr.bottom.toFixed(2)) };
+      });
+      return { sheetsCount: sheets.length, ps };
+    });
+    assert.strictEqual(sSuccRef.pages.length, succTrailingCheck.sheetsCount);
+    assert.strictEqual(succTrailingCheck.ps.every(x => x.sheetIdx >= 0), true, `SCOPE_successive_refusals fora: ${JSON.stringify(succTrailingCheck)}`);
+    assert.strictEqual(succTrailingCheck.ps[0].sheetIdx, succTrailingCheck.ps[1].sheetIdx);
+    assert.strictEqual(succTrailingCheck.ps[2].sheetIdx, succTrailingCheck.ps[1].sheetIdx + 1);
+    results.SCOPE_successive_refusals = {
+      pages: sSuccRef.pages.length,
+      sheetsDom: succTrailingCheck.sheetsCount,
+      refusalCount: sSuccRef.diagnostics.filter(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED').length,
+      trailingPs: succTrailingCheck.ps,
+    };
+
+    // =========================================================================
+    // SCOPE-01E: Controle de preservação 1xN (ROWSPAN_GROUP_EXCEEDS_PAGE; STALE_BREAK pré-existente mantido fora do recorte)
+    // =========================================================================
+    const doc1x2Preserved = {
+      type: 'doc',
+      content: [
+        {
+          type: 'table',
+          content: [{
+            type: 'tableRow',
+            content: [
+              { type: 'tableCell', content: Array.from({ length: 130 }, (_, i) => ({ type: 'paragraph', content: [{ type: 'text', text: `1x2-L-${i + 1}` }] })) },
+              { type: 'tableCell', content: Array.from({ length: 40 }, (_, i) => ({ type: 'paragraph', content: [{ type: 'text', text: `1x2-R-${i + 1}` }] })) },
+            ],
+          }],
+        },
+        { type: 'paragraph', content: [{ type: 'text', text: '1x2 Pós 1' }] },
+        { type: 'paragraph', content: [{ type: 'text', text: '1x2 Pós 2' }] },
+        { type: 'pageBreak' },
+        { type: 'paragraph', content: [{ type: 'text', text: '1x2 Pós manual' }] },
+      ],
+    };
+    const s1x2 = await settleDoc(page, doc1x2Preserved);
+    const a1x2 = await auditMultiRowLayout2D(page, { excludeRowIndices: [0] });
+    assert.strictEqual(s1x2.diagnostics.filter(d => d.code === 'ROWSPAN_GROUP_EXCEEDS_PAGE').length, 1);
+    const manual1x2After = a1x2.postTable.details[a1x2.postTable.details.length - 1];
+    assert.strictEqual(manual1x2After.contained, true);
+    assert(s1x2.breaks.some(b => b.origin === 'manual' && b.renderer === 'manual-spacer'));
+    results.SCOPE_1xN_preserved = {
+      pages: s1x2.pages.length,
+      diagnostics: s1x2.diagnostics.map(d => d.code),
+      manualAfterContained: manual1x2After.contained,
+      manualAfterSheet: manual1x2After.sheetIdx,
     };
 
     assert.strictEqual(consoleErrors.length, 0, `Erros no console: ${consoleErrors.join('; ')}`);
