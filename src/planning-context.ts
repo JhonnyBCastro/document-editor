@@ -23,9 +23,25 @@ export type CoordinatedRowBoundaryRecord = {
     perCellSplits: Map<number, CoordinatedCellSplit>;
 };
 
+export type CoordinatedRowMeta = {
+    rowPos: number;
+    rowEnd: number;
+    rowIndex: number;
+    cellCount: number;
+    boundaries: CoordinatedRowBoundaryRecord[];
+};
+
 export type TableEntryRecord = {
     tablePos: number;
     kind: 'table_cell_start_transport' | 'table_integral_transport';
+    targetBeforeEntry: number;
+    targetAfterEntry: number;
+    transportBreakPos: number;
+};
+
+export type RowEntryRecord = {
+    rowPos: number;
+    tablePos: number;
     targetBeforeEntry: number;
     targetAfterEntry: number;
     transportBreakPos: number;
@@ -66,10 +82,17 @@ export type BreakIncorporationSpec = {
         tablePos: number;
         kind: 'table_cell_start_transport' | 'table_integral_transport';
     };
+    rowEntry?: {
+        tablePos: number;
+        rowPos: number;
+    };
     intrarowBoundary?: {
         tablePos: number;
         tableEnd: number;
         cellCount: number;
+        rowPos?: number;
+        rowEnd?: number;
+        rowIndex?: number;
         record: CoordinatedRowBoundaryRecord;
     };
     intracellSplit?: {
@@ -83,6 +106,9 @@ export type ReversalScopeSpec =
         kind: 'row_intrarow';
         tablePos: number;
         tableEnd: number;
+        rowPos?: number;
+        rowEnd?: number;
+        rowIndex?: number;
     }
     | {
         kind: 'cell_intrapar';
@@ -117,12 +143,14 @@ export class PlanningContext {
 
     public readonly breaks: BreakDecision[] = [];
     public readonly tableEntries = new Map<number, TableEntryRecord>();
+    public readonly rowEntries = new Map<number, RowEntryRecord>();
     public readonly intraparTableBreakMeta = new Map<number, { tableEnd: number; breaks: IntraparBreakRecord[] }>();
     public readonly intrarowTableMeta = new Map<number, {
         tablePos: number;
         tableEnd: number;
         cellCount: number;
         boundaries: CoordinatedRowBoundaryRecord[];
+        rows?: Map<number, CoordinatedRowMeta>;
     }>();
     public readonly blockedRegions: BlockedRegionRecord[] = [];
     public readonly refusedUnitContinuities: RefusedUnitContinuityRecord[] = [];
@@ -227,6 +255,22 @@ export class PlanningContext {
         return this.targetNeutralY;
     }
 
+    /** Garante registro de entrada por linha (`tableRow`) para reversão isolada de linhas em tabelas M×N. */
+    public ensureRowEntryTarget(tablePos: number, rowPos: number): number {
+        const existing = this.rowEntries.get(rowPos);
+        if (existing) {
+            return existing.targetAfterEntry;
+        }
+        this.rowEntries.set(rowPos, {
+            rowPos,
+            tablePos,
+            targetBeforeEntry: this.targetNeutralY,
+            targetAfterEntry: this.targetNeutralY,
+            transportBreakPos: rowPos,
+        });
+        return this.targetNeutralY;
+    }
+
     /** Incorpora quebra manual preservando atualização de `targetNeutralY` e época contextual. */
     public incorporateManualBreak(decision: BreakDecision, nextTarget: number): void {
         this.breaks.push(decision);
@@ -276,9 +320,22 @@ export class PlanningContext {
                 targetAfterEntry: nextTarget,
                 transportBreakPos: spec.decision.pos,
             });
+        } else if (spec.rowEntry) {
+            const prevRowEntry = this.rowEntries.get(spec.rowEntry.rowPos);
+            this.rowEntries.set(spec.rowEntry.rowPos, {
+                rowPos: spec.rowEntry.rowPos,
+                tablePos: spec.rowEntry.tablePos,
+                targetBeforeEntry: prevRowEntry ? prevRowEntry.targetBeforeEntry : priorTarget,
+                targetAfterEntry: nextTarget,
+                transportBreakPos: spec.decision.pos,
+            });
         } else if (spec.intrarowBoundary) {
             const { tablePos, tableEnd, cellCount, record } = spec.intrarowBoundary;
-            if (!this.tableEntries.has(tablePos)) {
+            const rowPos = spec.intrarowBoundary.rowPos ?? (tablePos + 1);
+            const rowEnd = spec.intrarowBoundary.rowEnd ?? (tableEnd - 1);
+            const rowIndex = spec.intrarowBoundary.rowIndex ?? 0;
+
+            if (rowIndex === 0 && !this.tableEntries.has(tablePos)) {
                 this.tableEntries.set(tablePos, {
                     tablePos,
                     kind: 'table_cell_start_transport',
@@ -287,11 +344,29 @@ export class PlanningContext {
                     transportBreakPos: tablePos,
                 });
             }
+            if (!this.rowEntries.has(rowPos)) {
+                this.rowEntries.set(rowPos, {
+                    rowPos,
+                    tablePos,
+                    targetBeforeEntry: priorTarget,
+                    targetAfterEntry: priorTarget,
+                    transportBreakPos: rowPos,
+                });
+            }
             let coordMeta = this.intrarowTableMeta.get(tablePos);
             if (!coordMeta) {
-                coordMeta = { tablePos, tableEnd, cellCount, boundaries: [] };
+                coordMeta = { tablePos, tableEnd, cellCount, boundaries: [], rows: new Map() };
                 this.intrarowTableMeta.set(tablePos, coordMeta);
+            } else if (!coordMeta.rows) {
+                coordMeta.rows = new Map();
             }
+            const rowsMap = coordMeta.rows ?? (coordMeta.rows = new Map());
+            let rowMeta = rowsMap.get(rowPos);
+            if (!rowMeta) {
+                rowMeta = { rowPos, rowEnd, rowIndex, cellCount, boundaries: [] };
+                rowsMap.set(rowPos, rowMeta);
+            }
+            rowMeta.boundaries.push(record);
             coordMeta.boundaries.push(record);
         } else if (spec.intracellSplit) {
             const { tablePos, tableEnd } = spec.intracellSplit;
@@ -336,31 +411,67 @@ export class PlanningContext {
     public revertScope(scope: ReversalScopeSpec): ReversalResult {
         const beforeCount = this.breaks.length;
         const reasonTag = scope.kind === 'row_intrarow' ? 'table_row_intrapar_split' : 'table_cell_intrapar_split';
+        const rangeStart = scope.kind === 'row_intrarow' && scope.rowPos !== undefined ? scope.rowPos : scope.tablePos;
+        const rangeEnd = scope.kind === 'row_intrarow' && scope.rowEnd !== undefined ? scope.rowEnd : scope.tableEnd;
 
         for (let bi = this.breaks.length - 1; bi >= 0; bi--) {
             const b = this.breaks[bi];
-            if (b.pos > scope.tablePos && b.pos < scope.tableEnd && b.reasons.includes(reasonTag)) {
+            if (b.pos > rangeStart && b.pos < rangeEnd && b.reasons.includes(reasonTag)) {
                 this.breaks.splice(bi, 1);
             }
         }
 
+        let preservedEntryTransport = false;
         if (scope.kind === 'row_intrarow') {
-            this.intrarowTableMeta.delete(scope.tablePos);
+            if (scope.rowPos !== undefined) {
+                const coordMeta = this.intrarowTableMeta.get(scope.tablePos);
+                if (coordMeta?.rows) {
+                    coordMeta.rows.delete(scope.rowPos);
+                    coordMeta.boundaries = Array.from(coordMeta.rows.values())
+                        .sort((a, b) => a.rowIndex - b.rowIndex)
+                        .flatMap(r => r.boundaries);
+                    if (coordMeta.rows.size === 0) {
+                        this.intrarowTableMeta.delete(scope.tablePos);
+                    }
+                } else {
+                    this.intrarowTableMeta.delete(scope.tablePos);
+                }
+            } else {
+                this.intrarowTableMeta.delete(scope.tablePos);
+            }
         } else {
             this.intraparTableBreakMeta.delete(scope.tablePos);
         }
 
-        let preservedEntryTransport = false;
-        const tEntry = this.tableEntries.get(scope.tablePos);
-        if (tEntry) {
-            preservedEntryTransport = this.breaks.some(
-                b =>
-                    b.pos === tEntry.transportBreakPos &&
-                    (b.reasons.includes('table_cell_start_transport') || b.reasons.includes('table_integral_transport'))
-            );
-            this.targetNeutralY = preservedEntryTransport ? tEntry.targetAfterEntry : tEntry.targetBeforeEntry;
-            if (!preservedEntryTransport) {
-                this.tableEntries.delete(scope.tablePos);
+        const isNonInitialRow = scope.kind === 'row_intrarow' && scope.rowPos !== undefined && scope.rowPos > scope.tablePos + 1;
+        if (isNonInitialRow) {
+            const rEntry = this.rowEntries.get(scope.rowPos!);
+            if (rEntry) {
+                preservedEntryTransport = this.breaks.some(
+                    b => b.pos === rEntry.transportBreakPos && b.renderer === 'table-row-spacer'
+                );
+                this.targetNeutralY = preservedEntryTransport ? rEntry.targetAfterEntry : rEntry.targetBeforeEntry;
+                if (!preservedEntryTransport) {
+                    this.rowEntries.delete(scope.rowPos!);
+                }
+            }
+        } else {
+            const tEntry = this.tableEntries.get(scope.tablePos);
+            if (tEntry) {
+                preservedEntryTransport = this.breaks.some(
+                    b =>
+                        b.pos === tEntry.transportBreakPos &&
+                        (b.reasons.includes('table_cell_start_transport') || b.reasons.includes('table_integral_transport'))
+                );
+                this.targetNeutralY = preservedEntryTransport ? tEntry.targetAfterEntry : tEntry.targetBeforeEntry;
+                if (!preservedEntryTransport) {
+                    this.tableEntries.delete(scope.tablePos);
+                }
+            }
+            if (scope.kind === 'row_intrarow' && scope.rowPos !== undefined) {
+                if (!preservedEntryTransport) {
+                    this.rowEntries.delete(scope.rowPos);
+                }
             }
         }
 
@@ -485,6 +596,15 @@ export class PlanningContext {
             for (const boundary of meta.boundaries) {
                 if (!this.breaks.some(b => b.pos === boundary.anchorPos && b.reasons.includes('table_row_intrapar_split'))) {
                     throw new Error(`PlanningContext: registro intralinha órfão em tablePos=${tablePos}, anchorPos=${boundary.anchorPos}.`);
+                }
+            }
+            if (meta.rows) {
+                for (const [rowPos, rowMeta] of meta.rows.entries()) {
+                    for (const boundary of rowMeta.boundaries) {
+                        if (!this.breaks.some(b => b.pos === boundary.anchorPos && b.reasons.includes('table_row_intrapar_split'))) {
+                            throw new Error(`PlanningContext: registro intralinha órfão em tablePos=${tablePos}, rowPos=${rowPos}, anchorPos=${boundary.anchorPos}.`);
+                        }
+                    }
                 }
             }
         }
