@@ -901,11 +901,138 @@ async function moveCaretAndVerify(page, targetPos, keys) {
     assert.strictEqual(aUndone.perRowAudit[0].frameCount, 3);
     assert(aUndone.perRowAudit[1].frameCount >= 2);
 
+    // Complemento ML03 (P0.1/E1.0): edição real exclusiva por teclado alterando acomodação + Undo por teclado (Ctrl+Z)
+    // restaurando semântica e geometria com registro explícito de foco e seleção.
+    const r0c1EndInfo = await page.evaluate(() => {
+      const ed = window.__canonE2E.instance.editor;
+      const tbl = ed.state.doc.firstChild;
+      const r0 = tbl.child(0);
+      const r0c0 = r0.child(0);
+      const r0c1 = r0.child(1);
+      const r0c1Start = 2 + r0c0.nodeSize;
+      const targetIdx = r0c1.childCount - 2;
+      let pPos = r0c1Start + 1;
+      for (let i = 0; i < targetIdx; i++) pPos += r0c1.child(i).nodeSize;
+      const targetPara = r0c1.child(targetIdx);
+      return {
+        caretPos: pPos + 1 + targetPara.content.size,
+        targetIdx,
+      };
+    });
+    const navKbStart = await moveCaretAndVerify(page, r0c1EndInfo.caretPos, ['ArrowLeft', 'ArrowRight']);
+    assert.strictEqual(navKbStart.hasFocus, true);
+    assert.strictEqual(navKbStart.domInsidePm, true);
+
+    const KB_ENTERS = 10;
+    for (let k = 0; k < KB_ENTERS; k++) {
+      await page.keyboard.press('Enter');
+      await page.keyboard.type(`KB-${k}`);
+    }
+    const sKbChanged = await page.evaluate(() => window.__canonE2E.whenLayoutStable());
+    assert.strictEqual(sKbChanged.diagnostics.length, 0, `ML03 keyboard shift diagnostics: ${JSON.stringify(sKbChanged.diagnostics)}`);
+    const jsonKbChanged = await page.evaluate(() => window.__canonE2E.instance.editor.getJSON());
+    const expectedKbChanged = deepClone(jsonExpectedBeforeLayout);
+    const r0c1Arr = expectedKbChanged.content[0].content[0].content[1].content;
+    r0c1Arr.splice(
+      r0c1EndInfo.targetIdx + 1,
+      0,
+      ...Array.from({ length: KB_ENTERS }, (_, k) => ({
+        type: 'paragraph',
+        content: [{ type: 'text', text: `KB-${k}` }],
+      }))
+    );
+    assert.deepStrictEqual(jsonKbChanged, expectedKbChanged);
+
+    await page.evaluate(() => window.scrollTo(0, 0));
+    const aKbChanged = await auditMultiRowLayout2D(page);
+    const kbRowSplits = sKbChanged.breaks.filter(b => b.reasons.includes('table_row_intrapar_split'));
+    assert.strictEqual(aKbChanged.outOfBoundsLines, 0);
+    assert.strictEqual(aKbChanged.textToFrameMismatches, 0);
+    assert.strictEqual(aKbChanged.rowOverlapCount, 0);
+    assert.strictEqual(aKbChanged.perRowAudit[0].frameCount, 3);
+    assert(aKbChanged.perRowAudit[1].frameCount >= 2 && aKbChanged.perRowAudit[1].frameCount <= 3);
+    const kbSplitPosChanged = JSON.stringify(kbRowSplits.map(b => b.pos)) !== JSON.stringify(rowSplits2.map(b => b.pos));
+    const kbR0BottomDelta = Number((aKbChanged.perRowAudit[0].maxLineBottom - a2.perRowAudit[0].maxLineBottom).toFixed(2));
+    const kbR1TopDelta = Number((aKbChanged.perRowAudit[1].minLineTop - a2.perRowAudit[1].minLineTop).toFixed(2));
+    assert(kbSplitPosChanged && (kbR0BottomDelta > 100 || kbR1TopDelta > 20 || sKbChanged.pages.length !== s2.pages.length),
+      `ML03 teclado deve alterar a acomodação (splitPosChanged=${kbSplitPosChanged}, r0BotDelta=${kbR0BottomDelta}, r1TopDelta=${kbR1TopDelta}, pages=${s2.pages.length}->${sKbChanged.pages.length})`);
+
+    const kbFocusAfterEdit = await page.evaluate(() => {
+      const ed = window.__canonE2E.instance.editor;
+      const pm = ed.view.dom;
+      const sel = window.getSelection();
+      return {
+        hasFocus: document.activeElement === pm || pm.contains(document.activeElement),
+        domInsidePm: Boolean(sel?.anchorNode && pm.contains(sel.anchorNode)),
+        domRangeCount: sel?.rangeCount ?? 0,
+        from: ed.state.selection.from,
+        to: ed.state.selection.to,
+      };
+    });
+    assert.strictEqual(kbFocusAfterEdit.hasFocus, true);
+    assert.strictEqual(kbFocusAfterEdit.domInsidePm, true);
+
+    let kbUndoSteps = 0;
+    const baselineJsonStr = JSON.stringify(jsonExpectedBeforeLayout);
+    for (let u = 0; u < 30; u++) {
+      const curJsonStr = await page.evaluate(() => JSON.stringify(window.__canonE2E.instance.editor.getJSON()));
+      if (curJsonStr === baselineJsonStr) break;
+      await page.keyboard.down('Control');
+      await page.keyboard.press('z');
+      await page.keyboard.up('Control');
+      kbUndoSteps++;
+    }
+    assert(kbUndoSteps >= 1 && kbUndoSteps <= 30, `Undo por teclado esperado em [1..30], obteve ${kbUndoSteps}`);
+    const sKbUndone = await page.evaluate(() => window.__canonE2E.whenLayoutStable());
+    const jsonKbUndone = await page.evaluate(() => window.__canonE2E.instance.editor.getJSON());
+    assert.deepStrictEqual(jsonKbUndone, jsonExpectedBeforeLayout);
+    assert.strictEqual(sKbUndone.diagnostics.length, 0);
+    const kbUndoneRowSplits = sKbUndone.breaks.filter(b => b.reasons.includes('table_row_intrapar_split'));
+    assert.strictEqual(kbUndoneRowSplits.length, rowSplits2.length);
+    assert.deepStrictEqual(kbUndoneRowSplits.map(b => b.pos), rowSplits2.map(b => b.pos));
+    assert.strictEqual(sKbUndone.pages.length, s2.pages.length);
+
+    await page.evaluate(() => window.scrollTo(0, 0));
+    const aKbUndone = await auditMultiRowLayout2D(page);
+    assert.strictEqual(aKbUndone.outOfBoundsLines, 0);
+    assert.strictEqual(aKbUndone.textToFrameMismatches, 0);
+    assert.strictEqual(aKbUndone.rowOverlapCount, 0);
+    assert.strictEqual(aKbUndone.perRowAudit[0].frameCount, 3);
+    assert.strictEqual(aKbUndone.perRowAudit[1].frameCount, a2.perRowAudit[1].frameCount);
+    assert(aKbUndone.perRowAudit[0].maxRowAlignDelta <= 1.0);
+    assert(aKbUndone.perRowAudit[1].maxRowAlignDelta <= 1.0);
+    assert(Math.abs(aKbUndone.perRowAudit[1].minLineTop - a2.perRowAudit[1].minLineTop) <= 1.0);
+
+    const kbFocusAfterUndo = await page.evaluate(() => {
+      const ed = window.__canonE2E.instance.editor;
+      const pm = ed.view.dom;
+      const sel = window.getSelection();
+      return {
+        hasFocus: document.activeElement === pm || pm.contains(document.activeElement),
+        domInsidePm: Boolean(sel?.anchorNode && pm.contains(sel.anchorNode)),
+        domRangeCount: sel?.rangeCount ?? 0,
+        from: ed.state.selection.from,
+        to: ed.state.selection.to,
+      };
+    });
+    assert.strictEqual(kbFocusAfterUndo.hasFocus, true);
+    assert.strictEqual(kbFocusAfterUndo.domInsidePm, true);
+    assert(kbFocusAfterUndo.domRangeCount >= 1);
+
     results.ML03 = {
       navR0From: navR0.from,
       auxSplitChecked: auxCellSplitPos !== null,
       shrunkPages: sShrunk.pages.length,
       undoneSplits: sUndone.breaks.filter(b => b.reasons.includes('table_row_intrapar_split')).length,
+      kbShiftEnters: KB_ENTERS,
+      kbShiftPages: sKbChanged.pages.length,
+      kbShiftSplitPosChanged: kbSplitPosChanged,
+      kbShiftR1DeltaTop: Number((aKbChanged.perRowAudit[1].minLineTop - a2.perRowAudit[1].minLineTop).toFixed(2)),
+      kbFocusAfterEdit,
+      kbUndoSteps,
+      kbUndonePages: sKbUndone.pages.length,
+      kbUndoneSplits: kbUndoneRowSplits.length,
+      kbFocusAfterUndo,
     };
 
     // =========================================================================
@@ -1027,7 +1154,7 @@ async function moveCaretAndVerify(page, targetPos, keys) {
     results.ML04c = { pages: s4c.pages.length, frames: a4c.totalFrames, outOfBounds: a4c.outOfBoundsLines };
 
     // =========================================================================
-    // Sondas explícitas TERM-01 (afterBlockPos === docSize) e TERM-02 (afterBlockPos === nextManualPos)
+    // TERM-01 (afterBlockPos === docSize) e TERM-02 (afterBlockPos === nextManualPos) com asserções explícitas
     // =========================================================================
     const baseOver = deepClone(docMultiRowSuccessive);
     for (let i = 0; i < 60; i++) {
@@ -1046,8 +1173,26 @@ async function moveCaretAndVerify(page, targetPos, keys) {
     };
     const sTerm01 = await settleDoc(page, docTerm01);
     const aTerm01 = await auditMultiRowLayout2D(page, { excludeRowIndices: [1] });
-    results.TERM01_probe = {
+    assert.strictEqual(sTerm01.diagnostics.filter(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED').length, 1);
+    assert.strictEqual(sTerm01.diagnostics.filter(d => d.code === 'STALE_BREAK').length, 0);
+    assert.strictEqual(sTerm01.diagnostics.filter(d => d.code === 'LAYOUT_CONVERGENCE_LIMIT').length, 0);
+    assert.strictEqual(sTerm01.pages.length, 6, `TERM-01 deve projetar 6 folhas, obteve ${sTerm01.pages.length}`);
+    assert.strictEqual(aTerm01.sheetsCount, 6);
+    assert.strictEqual(aTerm01.perRowAudit[0].frameCount, 3);
+    assert(aTerm01.perRowAudit[0].maxRowAlignDelta <= 1.0);
+    assert.strictEqual(aTerm01.perRowAudit[1].frameCount, 0);
+    assert.strictEqual(aTerm01.perRowAudit[1].cells.every(c => !c.hasFragmentedClass && c.spacers === 0), true);
+    assert.strictEqual(aTerm01.nonExcludedOutOfBoundsLines, 0);
+    assert.strictEqual(aTerm01.postTable.outOfBounds, 0, `TERM-01 postTable fora: ${aTerm01.postTable.outOfBounds}`);
+    assert(sTerm01.breaks.every(b => b.effectiveDisplacement >= 220));
+    assert.strictEqual(aTerm01.postTable.details.length, 2);
+    assert.strictEqual(aTerm01.postTable.details[0].contained, true);
+    assert.strictEqual(aTerm01.postTable.details[1].contained, true);
+    assert.strictEqual(aTerm01.postTable.details[0].sheetIdx, 5);
+    assert.strictEqual(aTerm01.postTable.details[1].sheetIdx, 5);
+    results.TERM01 = {
       pages: sTerm01.pages.length,
+      sheetsDom: aTerm01.sheetsCount,
       breaks: sTerm01.breaks.map(b => ({ pos: b.pos, renderer: b.renderer, origin: b.origin, reasons: b.reasons, disp: b.effectiveDisplacement })),
       diagnostics: sTerm01.diagnostics.map(d => ({ code: d.code, pos: d.pos })),
       postTable: aTerm01.postTable,
@@ -1065,8 +1210,28 @@ async function moveCaretAndVerify(page, targetPos, keys) {
     };
     const sTerm02 = await settleDoc(page, docTerm02);
     const aTerm02 = await auditMultiRowLayout2D(page, { excludeRowIndices: [1] });
-    results.TERM02_probe = {
+    assert.strictEqual(sTerm02.diagnostics.filter(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED').length, 1);
+    assert.strictEqual(sTerm02.diagnostics.filter(d => d.code === 'STALE_BREAK').length, 0);
+    assert.strictEqual(sTerm02.diagnostics.filter(d => d.code === 'LAYOUT_CONVERGENCE_LIMIT').length, 0);
+    assert.strictEqual(sTerm02.pages.length, 7, `TERM-02 deve projetar 7 folhas, obteve ${sTerm02.pages.length}`);
+    assert.strictEqual(aTerm02.sheetsCount, 7);
+    assert.strictEqual(aTerm02.perRowAudit[0].frameCount, 3);
+    assert(aTerm02.perRowAudit[0].maxRowAlignDelta <= 1.0);
+    assert.strictEqual(aTerm02.perRowAudit[1].frameCount, 0);
+    assert.strictEqual(aTerm02.nonExcludedOutOfBoundsLines, 0);
+    assert.strictEqual(aTerm02.postTable.outOfBounds, 0, `TERM-02 postTable fora: ${aTerm02.postTable.outOfBounds}`);
+    assert(sTerm02.breaks.some(b => b.origin === 'manual' && b.renderer === 'manual-spacer' && b.effectiveDisplacement >= 220));
+    assert(sTerm02.breaks.every(b => b.effectiveDisplacement >= 220));
+    assert.strictEqual(aTerm02.postTable.details.length, 3);
+    assert.strictEqual(aTerm02.postTable.details[0].contained, true);
+    assert.strictEqual(aTerm02.postTable.details[1].contained, true);
+    assert.strictEqual(aTerm02.postTable.details[2].contained, true);
+    assert.strictEqual(aTerm02.postTable.details[0].sheetIdx, 5);
+    assert.strictEqual(aTerm02.postTable.details[1].sheetIdx, 5);
+    assert.strictEqual(aTerm02.postTable.details[2].sheetIdx, 6);
+    results.TERM02 = {
       pages: sTerm02.pages.length,
+      sheetsDom: aTerm02.sheetsCount,
       breaks: sTerm02.breaks.map(b => ({ pos: b.pos, renderer: b.renderer, origin: b.origin, reasons: b.reasons, disp: b.effectiveDisplacement })),
       diagnostics: sTerm02.diagnostics.map(d => ({ code: d.code, pos: d.pos })),
       postTable: aTerm02.postTable,
