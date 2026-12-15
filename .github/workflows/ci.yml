@@ -40,3 +40,11 @@ jobs:
 
       - name: Public TypeScript API
         run: npm run test:types:public
+
+      - name: Verify specimen fixture integrity
+        run: |
+          echo "a09de7ef83cfe5741a15e0f891885c78f494da6c95fa38a2a2706c50766d8957  tests/fixtures/documento-1797269337692.json" | sha256sum -c -
+
+      - name: Focal Chromium control (pos 379)
+        timeout-minutes: 5
+        run: node tests/e2e/table-intermediate-row-anchor.spec.cjs
