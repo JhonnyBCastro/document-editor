@@ -3,12 +3,17 @@ const path = require('node:path');
 const assert = require('node:assert');
 const puppeteer = require('puppeteer');
 const { createServer } = require('vite');
+const { loadVerifiedSpecimen } = require('./specimen-selector.cjs');
+const { compareSemanticPreservation } = require('./semantic-compare.cjs');
 
-async function settleDoc(page, doc) {
+async function settleDocWithSemantic(page, doc) {
   return page.evaluate(async (d) => {
     const s = window.__canonE2E;
     s.instance.editor.commands.setContent(d);
-    return (await s.whenLayoutStable()) ?? s.getSnapshot();
+    const afterImportDoc = s.instance.editor.getJSON();
+    const snap = (await s.whenLayoutStable()) ?? s.getSnapshot();
+    const afterStabilizationDoc = s.instance.editor.getJSON();
+    return { snap, afterImportDoc, afterStabilizationDoc };
   }, doc);
 }
 
@@ -177,62 +182,41 @@ async function auditCanonicalGeometry2D(page) {
   });
 }
 
-function loadSpecimenDoc() {
-  const fixtureCandidate = path.resolve(__dirname, '../../../fixtures/documento-1797269337692.json');
-  if (fs.existsSync(fixtureCandidate)) {
-    return JSON.parse(fs.readFileSync(fixtureCandidate, 'utf8'));
-  }
-  const makeParas = (arr) => arr.map(t => t ? { type: 'paragraph', content: [{ type: 'text', text: t }] } : { type: 'paragraph' });
-  return {
-    type: 'doc',
-    content: [{
-      type: 'table',
-      content: [
-        {
-          type: 'tableRow',
-          content: [
-            { type: 'tableCell', content: makeParas(['dsad', 'asdsad', 'sa', 'dsa', 'dsa', 'dsa', 'dsa', 'd', 'sad', 'sa', 'dsad', 'asdsad']) },
-            { type: 'tableCell', content: makeParas(['sadsad', 'sad', 'sa', 'dsa', 'd', 'sad', 'sadsad', 'sad', 'sa', 'dsa', 'd', 'sad', 'sadsad', 'sad', 'sa', 'dsa', 'd', 'sad', 'sadsad', 'sad', 'sa', 'dsa', 'd', 'sad', 'sadsad', 'sad', 'sa', 'dsa', 'd', 'sad', 'dsadsad', 'sad', 'sa']) },
-            { type: 'tableCell', content: makeParas(['dsadsad', 'sad', 'sadsad', 'sad', 'sa', 'd', 'sad', 'sa', 'dsadsadsad', 'sa', 'dsa', 'dsa', 'dsa']) },
-          ],
-        },
-        {
-          type: 'tableRow',
-          content: [
-            { type: 'tableCell', content: makeParas(['sad', 'sad', 'sad', 'sad', 'sad', 'sad', 'sad', 'sa', 'd', 'sad', 'sa', 'd', 'sd', 'sada']) },
-            { type: 'tableCell', content: makeParas(['sad', 'sad', 'sad', 'sad', 'sad', 'sad', 'sad', 'sad', 'sa', 'd', 'sad', 'sa', 'd', 'sd', 'sd', 'sd', 'sd', 'sd', 'sd', 'sd', 'sd', 'sd', 'sd', 'sd']) },
-            { type: 'tableCell', content: makeParas(['sd', 'sd', 'sd', 'sd', 'sd', 's', 'sd', 'sd', 'sada']) },
-          ],
-        },
-        {
-          type: 'tableRow',
-          content: [
-            { type: 'tableCell', content: makeParas(['sdasdsad', 'sad', 'sad', 'sa', 'd', 'sa', 'd', 'sa', 'd']) },
-            { type: 'tableCell', content: makeParas(['sdas', 'dsa', 'd', 'sad', 'sad', 'sa', 'dsa', 'd', 'sa', 'd', 'sad', 'sa', 'd', 'sad', 'sa']) },
-            { type: 'tableCell', content: makeParas(['sdas', 'd', 'sad', 'sa', 'd', 'sd', 'as']) },
-          ],
-        },
-      ],
-    }],
-  };
-}
-
 (async () => {
   const repoRoot = path.resolve(__dirname, '../..');
+  const specimenSelection = loadVerifiedSpecimen();
+  const specimenDoc = specimenSelection.doc;
+  console.log('SPECIMEN_SELECTED', JSON.stringify({
+    selectedPath: specimenSelection.selectedPath,
+    sha256: specimenSelection.sha256,
+    byteLength: specimenSelection.byteLength,
+  }));
+
+  const outDir = process.env.POS379_OUT_DIR ? path.resolve(process.env.POS379_OUT_DIR) : null;
+  if (outDir) {
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(path.join(outDir, 'specimen-input.json'), JSON.stringify(specimenDoc, null, 2));
+  }
+
   const server = await createServer({ root: repoRoot, server: { port: 0, host: '127.0.0.1' }, logLevel: 'silent' });
   await server.listen();
   const port = server.httpServer.address().port;
   const baseUrl = `http://127.0.0.1:${port}/tests/e2e/canonical-intrarow-evolution.html`;
 
   let browser;
-  const results = {};
+  const results = {
+    specimen: {
+      selectedPath: specimenSelection.selectedPath,
+      sha256: specimenSelection.sha256,
+      byteLength: specimenSelection.byteLength,
+    },
+  };
   try {
     browser = await puppeteer.launch({ headless: 'new', args: ['--no-sandbox', '--disable-setuid-sandbox'] });
     const consoleErrors = [];
     const pageErrors = [];
-    const specimenDoc = loadSpecimenDoc();
 
-    // Case 1a & 1b: Exact pos=379 reproducer profiles (arial_14 & p01_target_row1_348)
+    // Case 1a & 1b: Exact pos=379 reproducer profiles on verified custodied specimen
     for (const profile of [
       {
         name: 'specimen_arial_14',
@@ -250,8 +234,15 @@ function loadSpecimenDoc() {
       await page.goto(baseUrl, { waitUntil: 'networkidle0' });
       await page.addStyleTag({ content: profile.css });
 
-      const snap = await settleDoc(page, specimenDoc);
+      const { snap, afterImportDoc, afterStabilizationDoc } = await settleDocWithSemantic(page, specimenDoc);
+      const semantic = compareSemanticPreservation({ inputDoc: specimenDoc, afterImportDoc, afterStabilizationDoc });
       const audit = await auditCanonicalGeometry2D(page);
+
+      if (outDir && profile.name === 'specimen_p01_row1_349') {
+        fs.writeFileSync(path.join(outDir, `${profile.name}-after-import.json`), JSON.stringify(afterImportDoc, null, 2));
+        fs.writeFileSync(path.join(outDir, `${profile.name}-after-stabilization.json`), JSON.stringify(afterStabilizationDoc, null, 2));
+        fs.writeFileSync(path.join(outDir, `${profile.name}-semantic.json`), JSON.stringify(semantic, null, 2));
+      }
 
       assert.strictEqual(snap.diagnostics.length, 0, `${profile.name}: unexpected diagnostics ${JSON.stringify(snap.diagnostics)}`);
       assert.strictEqual(snap.pages.length, 2, `${profile.name}: expected 2 pages`);
@@ -265,16 +256,19 @@ function loadSpecimenDoc() {
       assert.deepStrictEqual(audit.rowSheetSummary.map(r => r.sheets), [[0], [1], [1]], `${profile.name}: expected R0 on sheet 0 and R1,R2 on sheet 1`);
 
       results[profile.name] = {
+        docKind: 'verified_specimen',
+        specimenSha256: specimenSelection.sha256,
         pages: snap.pages.length,
         breakPos: snap.breaks[0].pos,
         disp: snap.breaks[0].effectiveDisplacement,
         cellOutOfBounds: audit.cellOutOfBounds,
         rowSheets: audit.rowSheetSummary.map(r => r.sheets),
+        semantic,
       };
       await page.close();
     }
 
-    // Case 2: Specimen with trailing post-table paragraphs
+    // Case 2: Verified specimen with trailing post-table paragraphs
     {
       const page = await browser.newPage();
       await page.setViewport({ width: 1280, height: 1400 });
@@ -291,8 +285,15 @@ function loadSpecimenDoc() {
           { type: 'paragraph', content: [{ type: 'text', text: 'Parágrafo posterior 2 contido na folha 2.' }] },
         ],
       };
-      const snap = await settleDoc(page, docWithPost);
+      const { snap, afterImportDoc, afterStabilizationDoc } = await settleDocWithSemantic(page, docWithPost);
+      const semantic = compareSemanticPreservation({ inputDoc: docWithPost, afterImportDoc, afterStabilizationDoc });
       const audit = await auditCanonicalGeometry2D(page);
+      if (outDir) {
+        fs.writeFileSync(path.join(outDir, 'specimen_with_post_table-input.json'), JSON.stringify(docWithPost, null, 2));
+        fs.writeFileSync(path.join(outDir, 'specimen_with_post_table-after-import.json'), JSON.stringify(afterImportDoc, null, 2));
+        fs.writeFileSync(path.join(outDir, 'specimen_with_post_table-after-stabilization.json'), JSON.stringify(afterStabilizationDoc, null, 2));
+        fs.writeFileSync(path.join(outDir, 'specimen_with_post_table-semantic.json'), JSON.stringify(semantic, null, 2));
+      }
       assert.strictEqual(snap.diagnostics.length, 0);
       assert.strictEqual(snap.pages.length, 2);
       assert.strictEqual(snap.breaks[0].pos, 203);
@@ -300,11 +301,14 @@ function loadSpecimenDoc() {
       assert.strictEqual(audit.externalOutOfBounds, 0);
       assert.deepStrictEqual(audit.externalSheetIndices, [1]);
       results.specimen_with_post_table = {
+        docKind: 'verified_specimen_with_trailing_paragraphs',
+        specimenSha256: specimenSelection.sha256,
         pages: snap.pages.length,
         breakPos: snap.breaks[0].pos,
         externalSheetIndices: audit.externalSheetIndices,
         externalOutOfBounds: audit.externalOutOfBounds,
         cellOutOfBounds: audit.cellOutOfBounds,
+        semantic,
       };
       await page.close();
     }
@@ -333,7 +337,7 @@ function loadSpecimenDoc() {
           { type: 'paragraph', content: [{ type: 'text', text: 'Continuação pós-tabela após R1 alta coordenada.' }] },
         ],
       };
-      const snap = await settleDoc(page, docTallR1);
+      const { snap } = await settleDocWithSemantic(page, docTallR1);
       const audit = await auditCanonicalGeometry2D(page);
       assert.strictEqual(snap.diagnostics.some(d => d.code === 'TABLE_CELL_RESOLUTION_FAILED'), false);
       assert.strictEqual(audit.cellOutOfBounds, 0);
@@ -341,7 +345,9 @@ function loadSpecimenDoc() {
       assert.strictEqual(audit.cellFrameMismatch, 0);
       assert.strictEqual(audit.cellSpacerOverlap, 0);
       assert(snap.pages.length >= 3, `Expected >= 3 pages for tall R1, got ${snap.pages.length}`);
-      results.tall_intermediate_row_coordinated = {
+      results.synthetic_tall_intermediate_row_coordinated = {
+        docKind: 'synthetic',
+        syntheticId: 'SYNTH-TALL-R1-COORDINATED-001',
         pages: snap.pages.length,
         reasons: snap.breaks.map(b => b.reasons),
         cellOutOfBounds: audit.cellOutOfBounds,
@@ -350,7 +356,7 @@ function loadSpecimenDoc() {
       await page.close();
     }
 
-    // Case 4: Asymmetric 3x3 with monolithic unbreakable intermediate row R1 > local ceiling (preserves refusal & post-table continuity)
+    // Case 4: Synthetic asymmetric 3x3 with monolithic unbreakable intermediate row R1 > local ceiling
     {
       const page = await browser.newPage();
       await page.setViewport({ width: 1280, height: 1400 });
@@ -374,12 +380,14 @@ function loadSpecimenDoc() {
           { type: 'paragraph', content: [{ type: 'text', text: 'Fluxo posterior mantido após recusa legítima.' }] },
         ],
       };
-      const snap = await settleDoc(page, docMonolithicR1);
+      const { snap } = await settleDocWithSemantic(page, docMonolithicR1);
       const audit = await auditCanonicalGeometry2D(page);
       assert.strictEqual(snap.diagnostics.some(d => d.code === 'TABLE_CELL_RESOLUTION_FAILED'), false, 'Refusal path must not fail with TABLE_CELL_RESOLUTION_FAILED');
       assert(snap.diagnostics.some(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED' || d.code === 'ROWSPAN_GROUP_EXCEEDS_PAGE' || d.code === 'TABLE_CELL_UNBREAKABLE_BLOCK' || d.code === 'LAYOUT_DEGENERATE_COORDS'), `Expected refusal diagnostic, got ${JSON.stringify(snap.diagnostics)}`);
       assert.strictEqual(audit.externalOutOfBounds, 0, 'Post-table paragraph must remain physically contained after refusal');
-      results.unbreakable_r1_refusal_preserved = {
+      results.synthetic_unbreakable_r1_refusal_preserved = {
+        docKind: 'synthetic',
+        syntheticId: 'SYNTH-MONOLITHIC-R1-REFUSAL-001',
         diagnosticCodes: snap.diagnostics.map(d => d.code),
         externalOutOfBounds: audit.externalOutOfBounds,
         breaks: snap.breaks.map(b => ({ pos: b.pos, renderer: b.renderer, reasons: b.reasons })),
@@ -389,6 +397,9 @@ function loadSpecimenDoc() {
 
     if (consoleErrors.length > 0 || pageErrors.length > 0) {
       throw new Error(`Console/page errors: ${JSON.stringify({ consoleErrors, pageErrors })}`);
+    }
+    if (outDir) {
+      fs.writeFileSync(path.join(outDir, 'e2e-results.json'), JSON.stringify(results, null, 2));
     }
     console.log('TABLE_INTERMEDIATE_ROW_ANCHOR_E2E_PASS', JSON.stringify(results));
   } finally {
