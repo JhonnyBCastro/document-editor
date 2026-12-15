@@ -14,7 +14,7 @@ class SpecimenSelectionError extends Error {
 }
 
 function getDefaultSpecimenPath() {
-  return path.resolve(__dirname, '../../../fixtures/documento-1797269337692.json');
+  return path.resolve(__dirname, '../fixtures/documento-1797269337692.json');
 }
 
 function loadVerifiedSpecimen(options = {}) {

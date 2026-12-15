@@ -213,6 +213,7 @@ async function auditCanonicalGeometry2D(page) {
   };
   try {
     browser = await puppeteer.launch({ headless: 'new', args: ['--no-sandbox', '--disable-setuid-sandbox'] });
+    results.browserVersion = await browser.version();
     const consoleErrors = [];
     const pageErrors = [];
 
