@@ -1,5 +1,19 @@
 # Proveniência
 
+## Integração focal da resolução posicional tabular — ocorrência `379` (`feat/pos379-table-row-resolution-001`)
+
+- **Base canônica de partida:** `main` em [`7419ec6727278fff6455e926723ece28e70c6bea`](https://github.com/JhonnyBCastro/document-editor/commit/7419ec6727278fff6455e926723ece28e70c6bea) (`HEAD^{tree}: 1b1b6ed2e0564022b66edadd1554d9f36e4917d6`, originada da [Pull Request #35](https://github.com/JhonnyBCastro/document-editor/pull/35)).
+- **Objetos originais importados em ordem literal sobre `7419ec67`:**
+  1. `313efa931206612f008a9d7b4112106f772e0284` (`tree 900eb6fb051a0d067f2be00c5fee4823703a6024`) — solução produtiva focal em `src/controller.ts` (`+17/-1`, ancoragem na última célula em `findTableClosingOverflowOnStep`), suíte unitária `tests/unit/table-intermediate-row-anchor.spec.ts` e suíte E2E `tests/e2e/table-intermediate-row-anchor.spec.cjs` (`exp(pos379): anchor overflowing intermediate M×N table rows inside last cell`);
+  2. `d4972db1e26a0a7a9ff96c6e57b8ae7222ee3cb2` (`tree 1e7a648628b3ddddd275a5f7682347b5d73bfabd`) — amadurecimento instrumental e coleta `COMP-001` (`tests/e2e/specimen-selector.cjs`, `tests/e2e/semantic-compare.cjs`, `tests/unit/specimen-selector.spec.ts` e ajustes em `table-intermediate-row-anchor.spec.cjs`, mantendo `0` linhas de diff produtivo em `src/`).
+- **Commits subsequentes do corte de integração:**
+  3. Adaptação instrumental separada (`0aff6a674d58e0a339a1321740cbc74795f1cdbb`, `tree 49c54bf6ac83b30a66c5195d91139804fe335e30`): inclusão do exemplar verificado `tests/fixtures/documento-1797269337692.json` (`SHA-256 a09de7ef83cfe5741a15e0f891885c78f494da6c95fa38a2a2706c50766d8957`), caminho padrão do seletor no repositório, registro de `browserVersion` e controle focal pós-build no job `verify` (`.github/workflows/ci.yml`).
+  4. Commit exclusivamente documental nesta sequência (`docs/provenance.md`, `docs/limitations.md`, `README.md`).
+- **Distribuições e atribuição:**
+  - *Tarball experimental preservado (`313efa93` / `COMP-001` `d4972db1`):* `jhonny_bcastro-document-editor-0.1.0-rc.4.tgz` (`187.434` bytes, `SHA-256 2f32ce922b37981013796f3cac53d17791a29146aa4d0d33921f985de6cf0cd0`), com `39/39` arquivos em `dist/`, `LICENSE` e `package.json` preservados e paridade verificada no consumidor isolado da `COMP-001`.
+  - *Tarball de conferência pré-promoção (`feat/pos379-table-row-resolution-001`):* empacotado localmente após o commit documental e comparado byte a byte nos `39/39` arquivos de `dist/`, `package.json` e `LICENSE` contra `2f32ce92...`, atribuindo variação exclusivamente ao `README.md` atualizado no 4º commit documental e sustentando o reaproveitamento das evidências semânticas e físicas da `COMP-001`.
+- **Ressalvas e reservas preservadas:** mantêm-se inalteradas a versão nominal `0.1.0-rc.4`, o erro histórico único `TS2454` em `src/controller.ts:2093` (não bloqueante quando exclusivo e satisfeitas as regras/checks do repositório), as qualificações históricas do stress E2E e demais famílias em [Limitações](limitations.md), e permanecem reservadas a publicação npm, alteração de versão, tags, atualização de consumidores históricos e ampliações gerais em `src/policies.ts`.
+
 ## Integração delimitada `ED-CANONICAL-TABLE-MULTILINE-INTEGRATION-001` (`feat/canonical-table-multiline-integration-002`)
 
 - **Base canônica de partida:** `main` em [`fc7bd83bfc2ebd032e3314ce5ec08215a549eac0`](https://github.com/JhonnyBCastro/document-editor/commit/fc7bd83bfc2ebd032e3314ce5ec08215a549eac0) (`HEAD^{tree}: f0bb8ee29147ad6120a937d88c9c0e6342d8d676`, originada da [Pull Request #33](https://github.com/JhonnyBCastro/document-editor/pull/33)).
