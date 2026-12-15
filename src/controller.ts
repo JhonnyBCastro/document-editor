@@ -2464,7 +2464,23 @@ export class PaginationController {
                                     getCumulativeDisplacement(Math.min(docSize, rEnd)) - priorBeforeRow;
                                 const rowBottomNeutral = rRect.bottom - priorBeforeRow - installedInRow;
                                 if (rowBottomNeutral > ctx.targetNeutralY + 0.5) {
-                                    return rEnd - 1;
+                                    // Evitar retorno inter-célula no fechamento da linha (rEnd - 1), que não pertence a nenhuma
+                                    // célula nem à fronteira da linha seguinte; ancorar na última célula da própria linha r.
+                                    const lastCellIdx = rNode.childCount - 1;
+                                    if (lastCellIdx >= 0) {
+                                        let lastCellPos = rPos + 1;
+                                        for (let c = 0; c < lastCellIdx; c++) {
+                                            lastCellPos += rNode.child(c).nodeSize;
+                                        }
+                                        const lastCellNode = rNode.child(lastCellIdx);
+                                        const rowCellAnchorPos = Math.max(
+                                            lastCellPos,
+                                            lastCellPos + lastCellNode.nodeSize - 1
+                                        );
+                                        if (rowCellAnchorPos > currentLastBreakPos) {
+                                            return rowCellAnchorPos;
+                                        }
+                                    }
                                 }
                             }
                         }
