@@ -16,11 +16,15 @@ import {
 import { createDecorationFromDecision, createIntraparSpacerElement } from './decorations';
 import { calculatePageProjections } from './projection';
 import {
+    BlockedRegionRecord,
     BreakIncorporationSpec,
     CoordinatedCellSplit,
     CoordinatedRowBoundaryRecord,
+    CoordinatedRowEvaluationRecord,
     CoordinatedRowMeta,
+    OpenRowEvaluationRecord,
     PlanningContext,
+    RefusedUnitContinuityRecord,
 } from './planning-context';
 import {
     CoordinatedIntrarowOutcome,
@@ -243,6 +247,31 @@ export class PaginationController {
     private pendingCyclePublishedChanges: boolean = false;
     private lastPassOutcome: ConvergencePassOutcome = 'aborted';
     private currentCyclePasses: number = 0;
+    private lastRowEvaluationState: {
+        rowEvaluations: CoordinatedRowEvaluationRecord[];
+        openRowEvaluations: OpenRowEvaluationRecord[];
+        refusedUnitContinuities: RefusedUnitContinuityRecord[];
+        blockedRegions: BlockedRegionRecord[];
+    } = {
+        rowEvaluations: [],
+        openRowEvaluations: [],
+        refusedUnitContinuities: [],
+        blockedRegions: [],
+    };
+
+    public getLastRowEvaluationState(): {
+        rowEvaluations: CoordinatedRowEvaluationRecord[];
+        openRowEvaluations: OpenRowEvaluationRecord[];
+        refusedUnitContinuities: RefusedUnitContinuityRecord[];
+        blockedRegions: BlockedRegionRecord[];
+    } {
+        return {
+            rowEvaluations: this.lastRowEvaluationState.rowEvaluations.map(ev => ({ ...ev })),
+            openRowEvaluations: this.lastRowEvaluationState.openRowEvaluations.map(o => ({ ...o })),
+            refusedUnitContinuities: this.lastRowEvaluationState.refusedUnitContinuities.map(r => ({ ...r })),
+            blockedRegions: this.lastRowEvaluationState.blockedRegions.map(b => ({ ...b })),
+        };
+    }
     private publicationInvalidationsInAttempt: number = 0;
     private publicationRecoveryExhausted: boolean = false;
     private manualBreakNodeName: string;
@@ -1580,6 +1609,10 @@ export class PaginationController {
                         pos = stepRes.advanceToPos;
                         continue;
                     }
+                    if (stepRes.kind === 'contained_advance' || stepRes.kind === 'inconclusive_advance') {
+                        pos = stepRes.advanceToPos;
+                        continue;
+                    }
                     if (stepRes.kind === 'manual_preemption') {
                         if (handleManualPreemption(stepRes.neutralY, stepRes.atPendingManual, stepRes.blockStart, stepRes.blockEnd) === 'fatal') return;
                         continue;
@@ -1630,6 +1663,10 @@ export class PaginationController {
                         if (recoveryRes.kind === 'blocked_advance') {
                             blockedRegionStart = recoveryRes.blockStart;
                             blockedRegionEnd = recoveryRes.blockEnd;
+                            pos = recoveryRes.advanceToPos;
+                            continue;
+                        }
+                        if (recoveryRes.kind === 'contained_advance' || recoveryRes.kind === 'inconclusive_advance') {
                             pos = recoveryRes.advanceToPos;
                             continue;
                         }
@@ -2052,6 +2089,13 @@ export class PaginationController {
         }
 
         ctx.assertMetadataCoherence();
+
+        this.lastRowEvaluationState = {
+            rowEvaluations: Array.from(ctx.rowEvaluations.values()),
+            openRowEvaluations: [...ctx.openRowEvaluations],
+            refusedUnitContinuities: [...ctx.refusedUnitContinuities],
+            blockedRegions: [...ctx.blockedRegions],
+        };
 
         const { decorations: cellVisualDecos, signature: cellFrameSignature } =
             ctx.intraparTableBreakMeta.size > 0
@@ -2826,6 +2870,13 @@ export class PaginationController {
         return { kind: 'insufficient_exhausted' };
     }
 
+    private hasMeasuredDomLayout(el: HTMLElement | null): boolean {
+        if (!el || el.nodeType !== 1) return false;
+        const hasRealCssLayout = typeof el.offsetHeight === 'number' && el.offsetHeight > 0;
+        const hasInstanceRectMock = Object.prototype.hasOwnProperty.call(el, 'getBoundingClientRect');
+        return hasRealCssLayout || hasInstanceRectMock;
+    }
+
     private resolveCoordinatedIntrarowBreak(
         candidate: BreakCandidate,
         targetNeutralY: number,
@@ -2851,7 +2902,11 @@ export class PaginationController {
         const rowPos = targetRow?.rowPos ?? (tablePos + 1);
         const rowNode = targetRow?.rowNode ?? tableNode.firstChild;
         if (!rowNode || rowNode.type.name !== 'tableRow' || rowNode.childCount < 2) {
-            return { status: 'none' };
+            return {
+                status: 'inconclusive',
+                reason: 'unavailable_row_target',
+                missingDetail: 'Nó tableRow alvo ausente ou sem múltiplas células para avaliação coordenada.',
+            };
         }
 
         const isMultiRow = Boolean(candidate.map && candidate.map.height >= 2);
@@ -2861,6 +2916,18 @@ export class PaginationController {
                 ? prevMeta.boundaries[existingRowIntrapars - 1].sheetBottomScreen + totalGapSize + usableHeight
                 : priorBeforeRow + targetNeutralY;
         const nextSheetTopScreen = sheetBottomScreen + totalGapSize;
+        if (!Number.isFinite(priorBeforeRow) || !Number.isFinite(sheetBottomScreen) || !Number.isFinite(nextSheetTopScreen)) {
+            return {
+                status: 'inconclusive',
+                reason: 'non_finite_displacement',
+                missingDetail: `Deslocamento ou limite de folha não-finito em rowPos=${rowPos}.`,
+            };
+        }
+
+        const viewDomEl = this.view.dom as HTMLElement | null;
+        const viewHasCssLayout = Boolean(viewDomEl && typeof viewDomEl.offsetHeight === 'number' && viewDomEl.offsetHeight > 0);
+        const rowDomEl = this.view.nodeDOM(rowPos) as HTMLElement | null;
+        let anyRowOrCellDomLayout = this.hasMeasuredDomLayout(rowDomEl);
 
         // 1. Transporte de entrada da linha (para M×N também cobre R < H_row <= U sem acionar table_integral_transport)
         const entryGuardPos = rowIndex === 0 ? tablePos : rowPos;
@@ -2868,31 +2935,54 @@ export class PaginationController {
             let anyFirstUnitOverflows = false;
             let maxOverflowFirstHeight = 0;
             let firstOverflowBottom = 0;
+            let indivisibleExceedsCell: number | null = null;
 
             let scanCellPos = rowPos + 1;
             for (let c = 0; c < rowNode.childCount; c++) {
                 const cellNode = rowNode.child(c);
                 const cellDom = this.view.nodeDOM(scanCellPos) as HTMLElement | null;
+                if (this.hasMeasuredDomLayout(cellDom)) {
+                    anyRowOrCellDomLayout = true;
+                }
                 const vAlignComp = this.getCellVerticalAlignCompensation(cellDom);
                 const firstChild = cellNode.childCount > 0 ? cellNode.child(0) : null;
-                if (firstChild) {
+                if (firstChild && Number.isFinite(vAlignComp)) {
                     const firstParaPos = scanCellPos + 1;
                     const paraDom = this.view.nodeDOM(firstParaPos) as HTMLElement | null;
-                    if (paraDom) {
+                    if (this.hasMeasuredDomLayout(paraDom)) {
+                        anyRowOrCellDomLayout = true;
+                    }
+                    if (paraDom && paraDom.isConnected) {
                         const lines = firstChild.content.size === 0 ? [] : getVisualLines(paraDom);
                         if (lines.length > 0) {
                             const l0 = lines[0];
-                            if ((l0.bottom - vAlignComp) > sheetBottomScreen + 0.5) {
-                                anyFirstUnitOverflows = true;
-                                firstOverflowBottom = l0.bottom - vAlignComp;
-                                maxOverflowFirstHeight = Math.max(maxOverflowFirstHeight, l0.bottom - l0.top);
+                            if (Number.isFinite(l0.top) && Number.isFinite(l0.bottom) && l0.bottom >= l0.top) {
+                                const lineHeight = l0.bottom - l0.top;
+                                if ((l0.bottom - vAlignComp) > sheetBottomScreen + 0.5) {
+                                    anyFirstUnitOverflows = true;
+                                    firstOverflowBottom = l0.bottom - vAlignComp;
+                                    maxOverflowFirstHeight = Math.max(maxOverflowFirstHeight, lineHeight);
+                                    if (lineHeight > usableHeight + 0.5 && indivisibleExceedsCell === null) {
+                                        indivisibleExceedsCell = c;
+                                    }
+                                }
                             }
                         } else {
                             const pRect = paraDom.getBoundingClientRect();
-                            if (pRect.height > 0 && (pRect.bottom - vAlignComp) > sheetBottomScreen + 0.5) {
+                            if (
+                                Number.isFinite(pRect.top) &&
+                                Number.isFinite(pRect.bottom) &&
+                                Number.isFinite(pRect.height) &&
+                                pRect.height > 0 &&
+                                !isDegenerateZeroRect(pRect) &&
+                                (pRect.bottom - vAlignComp) > sheetBottomScreen + 0.5
+                            ) {
                                 anyFirstUnitOverflows = true;
                                 firstOverflowBottom = pRect.bottom - vAlignComp;
                                 maxOverflowFirstHeight = Math.max(maxOverflowFirstHeight, pRect.height);
+                                if (pRect.height > usableHeight + 0.5 && indivisibleExceedsCell === null) {
+                                    indivisibleExceedsCell = c;
+                                }
                             }
                         }
                     }
@@ -2900,7 +2990,44 @@ export class PaginationController {
                 scanCellPos += cellNode.nodeSize;
             }
 
-            const wholeRowFitsOnePage = isMultiRow ? this.measureTableRowHeight(rowPos, rowNode) <= usableHeight : false;
+            if (indivisibleExceedsCell !== null) {
+                return {
+                    status: 'conclusive_impediment',
+                    reason: 'indivisible_unit_exceeds_usable_height',
+                    failingCellIndex: indivisibleExceedsCell,
+                    message: `Unidade inicial indivisível da célula c=${indivisibleExceedsCell} excede a altura útil da folha (${usableHeight}px).`,
+                };
+            }
+
+            const hasMeasurableRowBox = this.hasMeasuredDomLayout(rowDomEl);
+            const rowRectBottom = hasMeasurableRowBox ? rowDomEl!.getBoundingClientRect().bottom : NaN;
+            let anyRowOverflows = anyFirstUnitOverflows;
+            if (!anyRowOverflows && isMultiRow) {
+                if (Number.isFinite(rowRectBottom)) {
+                    anyRowOverflows = rowRectBottom > sheetBottomScreen + 0.5;
+                } else if (!viewHasCssLayout && !anyRowOrCellDomLayout) {
+                    const rowEnd = rowPos + rowNode.nodeSize;
+                    let maxCoordsBottom = -Infinity;
+                    let cPosScan = rowPos + 1;
+                    for (let c = 0; c < rowNode.childCount; c++) {
+                        const cNode = rowNode.child(c);
+                        const cLast = Math.max(cPosScan + 1, Math.min(rowEnd - 1, cPosScan + cNode.nodeSize - 2));
+                        try {
+                            const cBot = this.view.coordsAtPos(cLast);
+                            if (typeof cBot.bottom === 'number' && Number.isFinite(cBot.bottom) && (cBot.top !== 0 || cBot.bottom !== 0)) {
+                                maxCoordsBottom = Math.max(maxCoordsBottom, cBot.bottom);
+                            }
+                        } catch {
+                            // Ignora posição não-mensurável em célula vazia
+                        }
+                        cPosScan += cNode.nodeSize;
+                    }
+                    anyRowOverflows = Number.isFinite(maxCoordsBottom) && maxCoordsBottom > sheetBottomScreen + 0.5;
+                }
+            }
+
+            const wholeRowFitsOnePage =
+                isMultiRow && anyRowOverflows && this.measureTableRowHeight(rowPos, rowNode) <= usableHeight;
             if (anyFirstUnitOverflows || wholeRowFitsOnePage) {
                 const priorBeforeEntry = rowIndex === 0
                     ? getCumulativeDisplacement(tablePos + 1)
@@ -2914,6 +3041,8 @@ export class PaginationController {
                     : (firstOverflowBottom - maxOverflowFirstHeight - priorBeforeEntry);
                 const pageTopNeutral = targetNeutralY - usableHeight;
                 if (
+                    Number.isFinite(rowTopNeutral) &&
+                    Number.isFinite(pageTopNeutral) &&
                     rowTopNeutral > pageTopNeutral + 1 &&
                     (wholeRowFitsOnePage || maxOverflowFirstHeight <= usableHeight)
                 ) {
@@ -2950,22 +3079,54 @@ export class PaginationController {
 
         // 2. Planejamento coordenado por célula para a fronteira física k = existingRowIntrapars
         const perCellSplits = new Map<number, CoordinatedCellSplit>();
-        let unresolvableOverflow = false;
+        let unresolvableOverflow: {
+            reason: 'indivisible_unit_exceeds_usable_height' | 'unresolvable_first_unit_overflow';
+            failingCellIndex: number;
+            message: string;
+        } | null = null;
+        let unavailableInfo: {
+            reason: 'unavailable_cell_dom' | 'unavailable_para_dom' | 'degenerate_or_nonfinite_geometry';
+            detail: string;
+        } | null = null;
+        let measuredCellCount = 0;
         let cellPos = rowPos + 1;
 
         for (let c = 0; c < rowNode.childCount; c++) {
             const cellNode = rowNode.child(c);
             const cellDom = this.view.nodeDOM(cellPos) as HTMLElement | null;
+            if (!cellDom || !cellDom.isConnected) {
+                if (!unavailableInfo) {
+                    unavailableInfo = {
+                        reason: 'unavailable_cell_dom',
+                        detail: `DOM da célula c=${c} em pos=${cellPos} ausente ou desconectado.`,
+                    };
+                }
+                cellPos += cellNode.nodeSize;
+                continue;
+            }
+            if (this.hasMeasuredDomLayout(cellDom)) {
+                anyRowOrCellDomLayout = true;
+            }
+
             const vAlignComp = this.getCellVerticalAlignCompensation(cellDom);
+            if (!Number.isFinite(vAlignComp)) {
+                if (!unavailableInfo) {
+                    unavailableInfo = {
+                        reason: 'degenerate_or_nonfinite_geometry',
+                        detail: `Compensação vertical não-finita na célula c=${c}.`,
+                    };
+                }
+                cellPos += cellNode.nodeSize;
+                continue;
+            }
+
             const prevBoundary = prevMeta && prevMeta.boundaries.length > 0
                 ? prevMeta.boundaries[prevMeta.boundaries.length - 1]
                 : null;
             const prevCellSplitPos = prevBoundary?.perCellSplits.get(c)?.pos ?? -1;
             const minAllowedCellPos = Math.max(currentLastBreakPos, prevCellSplitPos);
 
-            const spacerEls = cellDom
-                ? Array.from(cellDom.querySelectorAll('.page-break-widget[data-intrapar-spacer="true"]')) as HTMLElement[]
-                : [];
+            const spacerEls = Array.from(cellDom.querySelectorAll('.page-break-widget[data-intrapar-spacer="true"]')) as HTMLElement[];
             const spacerInfos = spacerEls.map(el => {
                 const attrDisp = parseFloat(el.getAttribute('data-displacement') || '0');
                 const rect = el.getBoundingClientRect();
@@ -2975,10 +3136,25 @@ export class PaginationController {
                 };
             });
 
-            // Deslocamentos planejados neste passe ainda não materializados no DOM
+            // Deslocamentos planejados neste passe ainda não materializados no DOM (ou delta em relação ao já instalado)
             const getPendingIntraDisp = (linePos: number, rawTop: number): number => {
-                if (!prevMeta || spacerInfos.length >= existingRowIntrapars) return 0;
+                if (!prevMeta) return 0;
                 let add = 0;
+                const installedCount = Math.min(spacerInfos.length, existingRowIntrapars);
+                for (let j = 0; j < installedCount; j++) {
+                    const prevSplit = prevMeta.boundaries[j]?.perCellSplits.get(c);
+                    const installedInfo = spacerInfos[j];
+                    if (
+                        prevSplit &&
+                        installedInfo &&
+                        Number.isFinite(installedInfo.bottom) &&
+                        Number.isFinite(installedInfo.disp) &&
+                        rawTop >= installedInfo.bottom - 1 &&
+                        Math.abs(prevSplit.disp - installedInfo.disp) > 0.5
+                    ) {
+                        add += prevSplit.disp - installedInfo.disp;
+                    }
+                }
                 for (let j = spacerInfos.length; j < existingRowIntrapars; j++) {
                     const prevSplit = prevMeta.boundaries[j]?.perCellSplits.get(c);
                     if (prevSplit && (linePos >= prevSplit.pos || rawTop >= prevSplit.overflowTopScreen - 1)) {
@@ -2999,12 +3175,15 @@ export class PaginationController {
                 return sub;
             };
 
-            const cellPadBottom = cellDom
-                ? ((parseFloat(window.getComputedStyle(cellDom).paddingBottom) || 0) + (parseFloat(window.getComputedStyle(cellDom).borderBottomWidth) || 0))
-                : 0;
+            const cellPadBottom =
+                (parseFloat(window.getComputedStyle(cellDom).paddingBottom) || 0) +
+                (parseFloat(window.getComputedStyle(cellDom).borderBottomWidth) || 0);
 
             let cellOverflowed = false;
             let cellSplit: CoordinatedCellSplit | null = null;
+            let cellHadUnavailableChild = false;
+            let cellOverflowReason: 'indivisible_unit_exceeds_usable_height' | 'unresolvable_first_unit_overflow' =
+                'unresolvable_first_unit_overflow';
             let childPos = cellPos + 1;
 
             for (let childIdx = 0; childIdx < cellNode.childCount; childIdx++) {
@@ -3014,86 +3193,136 @@ export class PaginationController {
 
                 if (childEnd > minAllowedCellPos) {
                     const paraDom = this.view.nodeDOM(childPos) as HTMLElement | null;
-                    if (paraDom) {
-                        const lines = child.content.size === 0 ? [] : getVisualLines(paraDom);
-                        const extraBottom = childIdx === cellNode.childCount - 1 ? cellPadBottom : 0;
+                    if (!paraDom || !paraDom.isConnected) {
+                        cellHadUnavailableChild = true;
+                        if (!unavailableInfo) {
+                            unavailableInfo = {
+                                reason: 'unavailable_para_dom',
+                                detail: `DOM do bloco filho child=${childIdx} na célula c=${c} (pos=${childPos}) ausente ou desconectado.`,
+                            };
+                        }
+                        childPos += childSize;
+                        continue;
+                    }
+                    if (this.hasMeasuredDomLayout(paraDom)) {
+                        anyRowOrCellDomLayout = true;
+                    }
 
-                        if (lines.length === 0) {
-                            const pRect = paraDom.getBoundingClientRect();
-                            if (pRect.height > 0) {
-                                const rawTop = pRect.top - vAlignComp;
-                                const rawBottom = pRect.bottom - vAlignComp;
-                                const pendingAdd = getPendingIntraDisp(childPos, rawTop);
-                                const sub = getFutureDispForTop(rawTop);
-                                const adjTop = rawTop + pendingAdd - sub;
-                                const adjBottom = (rawBottom + extraBottom) + pendingAdd - sub;
-                                if (adjBottom > sheetBottomScreen + 0.5) {
-                                    cellOverflowed = true;
-                                    if (childIdx > 0 && childPos > minAllowedCellPos) {
-                                        cellSplit = {
-                                            pos: childPos,
-                                            overflowTopScreen: adjTop,
-                                            disp: Math.max(totalGapSize, nextSheetTopScreen - adjTop),
-                                        };
-                                    }
-                                    break;
-                                }
-                            }
-                        } else {
-                            let lastFittingIdx = -1;
-                            let firstOverflowIdx = -1;
-                            for (let li = 0; li < lines.length; li++) {
-                                const l = lines[li];
-                                const rawTop = l.top - vAlignComp;
-                                const rawBottom = l.bottom - vAlignComp;
-                                if (
-                                    existingRowIntrapars > 0 &&
-                                    spacerInfos.length >= existingRowIntrapars &&
-                                    rawTop < spacerInfos[existingRowIntrapars - 1].bottom - 1
-                                ) {
-                                    lastFittingIdx = li;
-                                    continue;
-                                }
-                                const pendingAdd = getPendingIntraDisp(childPos + 1, rawTop);
-                                const sub = getFutureDispForTop(rawTop);
-                                const effectiveExtra = li === lines.length - 1 ? extraBottom : 0;
-                                const adjBottom = (rawBottom + effectiveExtra) + pendingAdd - sub;
-                                if (adjBottom <= sheetBottomScreen + 0.5) {
-                                    lastFittingIdx = li;
-                                } else {
-                                    firstOverflowIdx = li;
-                                    break;
-                                }
-                            }
+                    const lines = child.content.size === 0 ? [] : getVisualLines(paraDom);
+                    const extraBottom = childIdx === cellNode.childCount - 1 ? cellPadBottom : 0;
 
-                            if (firstOverflowIdx !== -1) {
+                    if (lines.length === 0) {
+                        const pRect = paraDom.getBoundingClientRect();
+                        if (!Number.isFinite(pRect.top) || !Number.isFinite(pRect.bottom) || !Number.isFinite(pRect.height)) {
+                            cellHadUnavailableChild = true;
+                            if (!unavailableInfo) {
+                                unavailableInfo = {
+                                    reason: 'degenerate_or_nonfinite_geometry',
+                                    detail: `Geometria não-finita em bloco sem linhas visuais c=${c}, child=${childIdx}.`,
+                                };
+                            }
+                        } else if (pRect.height > 0 && !isDegenerateZeroRect(pRect)) {
+                            const rawTop = pRect.top - vAlignComp;
+                            const rawBottom = pRect.bottom - vAlignComp;
+                            const pendingAdd = getPendingIntraDisp(childPos, rawTop);
+                            const sub = getFutureDispForTop(rawTop);
+                            const adjTop = rawTop + pendingAdd - sub;
+                            const adjBottom = (rawBottom + extraBottom) + pendingAdd - sub;
+                            if (adjBottom > sheetBottomScreen + 0.5) {
                                 cellOverflowed = true;
-                                const overflowLine = lines[firstOverflowIdx];
-                                const rawOverflowTop = overflowLine.top - vAlignComp;
-                                const splitPos = lastFittingIdx === -1
-                                    ? childPos
-                                    : this.findFirstPosOnVisualLine(paraDom, overflowLine);
-                                const pendingAdd = getPendingIntraDisp(splitPos ?? childPos, rawOverflowTop);
-                                const overflowSub = getFutureDispForTop(rawOverflowTop);
-                                const overflowTopScreen = rawOverflowTop + pendingAdd - overflowSub;
-
-                                if (lastFittingIdx === -1) {
-                                    if (childIdx > 0 && childPos > minAllowedCellPos) {
-                                        cellSplit = {
-                                            pos: childPos,
-                                            overflowTopScreen,
-                                            disp: Math.max(totalGapSize, nextSheetTopScreen - overflowTopScreen),
-                                        };
-                                    }
-                                } else if (splitPos !== null && splitPos > minAllowedCellPos) {
+                                if (pRect.height > usableHeight + 0.5) {
+                                    cellOverflowReason = 'indivisible_unit_exceeds_usable_height';
+                                }
+                                if (childIdx > 0 && childPos > minAllowedCellPos) {
                                     cellSplit = {
-                                        pos: splitPos,
-                                        overflowTopScreen,
-                                        disp: Math.max(totalGapSize, nextSheetTopScreen - overflowTopScreen),
+                                        pos: childPos,
+                                        overflowTopScreen: adjTop,
+                                        disp: Math.max(totalGapSize, nextSheetTopScreen - adjTop),
                                     };
                                 }
                                 break;
                             }
+                        } else if (child.content.size > 0 || viewHasCssLayout || anyRowOrCellDomLayout) {
+                            cellHadUnavailableChild = true;
+                            if (!unavailableInfo) {
+                                unavailableInfo = {
+                                    reason: 'degenerate_or_nonfinite_geometry',
+                                    detail: `Bloco sem geometria válida (zero/degenerada) em c=${c}, child=${childIdx}.`,
+                                };
+                            }
+                        }
+                    } else {
+                        const hasInvalidLine = lines.some(
+                            l => !Number.isFinite(l.top) || !Number.isFinite(l.bottom) || l.bottom < l.top
+                        );
+                        if (hasInvalidLine) {
+                            cellHadUnavailableChild = true;
+                            if (!unavailableInfo) {
+                                unavailableInfo = {
+                                    reason: 'degenerate_or_nonfinite_geometry',
+                                    detail: `Coordenadas de linha visual inválidas em c=${c}, child=${childIdx}.`,
+                                };
+                            }
+                            childPos += childSize;
+                            continue;
+                        }
+
+                        let lastFittingIdx = -1;
+                        let firstOverflowIdx = -1;
+                        for (let li = 0; li < lines.length; li++) {
+                            const l = lines[li];
+                            const rawTop = l.top - vAlignComp;
+                            const rawBottom = l.bottom - vAlignComp;
+                            if (
+                                existingRowIntrapars > 0 &&
+                                spacerInfos.length >= existingRowIntrapars &&
+                                rawTop < spacerInfos[existingRowIntrapars - 1].bottom - 1
+                            ) {
+                                lastFittingIdx = li;
+                                continue;
+                            }
+                            const pendingAdd = getPendingIntraDisp(childPos + 1, rawTop);
+                            const sub = getFutureDispForTop(rawTop);
+                            const effectiveExtra = li === lines.length - 1 ? extraBottom : 0;
+                            const adjBottom = (rawBottom + effectiveExtra) + pendingAdd - sub;
+                            if (adjBottom <= sheetBottomScreen + 0.5) {
+                                lastFittingIdx = li;
+                            } else {
+                                firstOverflowIdx = li;
+                                break;
+                            }
+                        }
+
+                        if (firstOverflowIdx !== -1) {
+                            cellOverflowed = true;
+                            const overflowLine = lines[firstOverflowIdx];
+                            if ((overflowLine.bottom - overflowLine.top) > usableHeight + 0.5) {
+                                cellOverflowReason = 'indivisible_unit_exceeds_usable_height';
+                            }
+                            const rawOverflowTop = overflowLine.top - vAlignComp;
+                            const splitPos = lastFittingIdx === -1
+                                ? childPos
+                                : this.findFirstPosOnVisualLine(paraDom, overflowLine);
+                            const pendingAdd = getPendingIntraDisp(splitPos ?? childPos, rawOverflowTop);
+                            const overflowSub = getFutureDispForTop(rawOverflowTop);
+                            const overflowTopScreen = rawOverflowTop + pendingAdd - overflowSub;
+
+                            if (lastFittingIdx === -1) {
+                                if (childIdx > 0 && childPos > minAllowedCellPos) {
+                                    cellSplit = {
+                                        pos: childPos,
+                                        overflowTopScreen,
+                                        disp: Math.max(totalGapSize, nextSheetTopScreen - overflowTopScreen),
+                                    };
+                                }
+                            } else if (splitPos !== null && splitPos > minAllowedCellPos) {
+                                cellSplit = {
+                                    pos: splitPos,
+                                    overflowTopScreen,
+                                    disp: Math.max(totalGapSize, nextSheetTopScreen - overflowTopScreen),
+                                };
+                            }
+                            break;
                         }
                     }
                 }
@@ -3102,23 +3331,74 @@ export class PaginationController {
 
             if (cellOverflowed) {
                 if (!cellSplit) {
-                    unresolvableOverflow = true;
+                    unresolvableOverflow = {
+                        reason: cellOverflowReason,
+                        failingCellIndex: c,
+                        message: cellOverflowReason === 'indivisible_unit_exceeds_usable_height'
+                            ? `Unidade visual da célula c=${c} excede a altura útil (${usableHeight}px) e impede divisão.`
+                            : `Transbordamento inicial sem fronteira divisível válida na célula c=${c}.`,
+                    };
                     break;
                 }
                 perCellSplits.set(c, cellSplit);
+            } else if (!cellHadUnavailableChild) {
+                measuredCellCount++;
             }
 
             cellPos += cellNode.nodeSize;
         }
 
-        if (unresolvableOverflow || perCellSplits.size === 0) {
-            return { status: 'none' };
+        if (unresolvableOverflow) {
+            return {
+                status: 'conclusive_impediment',
+                reason: unresolvableOverflow.reason,
+                failingCellIndex: unresolvableOverflow.failingCellIndex,
+                message: unresolvableOverflow.message,
+            };
+        }
+
+        const buildHeightEstimateMeta = () => {
+            const estimatedRowHeight = this.measureTableRowHeight(rowPos, rowNode);
+            if (!Number.isFinite(estimatedRowHeight) || estimatedRowHeight <= 0) {
+                return {};
+            }
+            return {
+                estimatedRowHeight,
+                exceedsUsableHeight: estimatedRowHeight > usableHeight + 0.5,
+            };
+        };
+
+        if (perCellSplits.size === 0) {
+            if (unavailableInfo) {
+                return {
+                    status: 'inconclusive',
+                    reason: unavailableInfo.reason,
+                    missingDetail: unavailableInfo.detail,
+                    ...buildHeightEstimateMeta(),
+                };
+            }
+            return {
+                status: 'contained',
+                reason: existingRowIntrapars > 0 ? 'remaining_parcels_contained' : 'no_overflow',
+                existingBoundariesCount: existingRowIntrapars,
+                measuredCellCount,
+                sheetBottomScreen,
+            };
         }
 
         if (existingRowIntrapars >= MAX_INTRAPAR_BREAKS_PER_CELL) {
             return {
                 status: 'limit_exceeded',
                 message: `Linha 1xN excedeu o limite de ${MAX_INTRAPAR_BREAKS_PER_CELL} fronteiras internas (até 3 áreas úteis).`,
+            };
+        }
+
+        if (unavailableInfo) {
+            return {
+                status: 'inconclusive',
+                reason: unavailableInfo.reason,
+                missingDetail: unavailableInfo.detail,
+                ...buildHeightEstimateMeta(),
             };
         }
 
@@ -3130,12 +3410,32 @@ export class PaginationController {
                 anchorSplit = split;
             }
         }
-        if (!anchorSplit || anchorPos <= currentLastBreakPos || !Number.isFinite(anchorPos)) {
-            return { status: 'none' };
+        if (!anchorSplit || !Number.isFinite(anchorPos)) {
+            return {
+                status: 'inconclusive',
+                reason: 'degenerate_or_nonfinite_geometry',
+                missingDetail: 'Âncora coordenada indisponível ou não-finita após avaliação das células.',
+                ...buildHeightEstimateMeta(),
+            };
+        }
+        if (anchorPos <= currentLastBreakPos) {
+            return {
+                status: 'conclusive_impediment',
+                reason: 'invalid_anchor_after_overflow',
+                message: `Âncora coordenada pos=${anchorPos} não avança além da última quebra em ${currentLastBreakPos}.`,
+            };
         }
 
         const spaceLeft = Math.max(0, sheetBottomScreen - anchorSplit.overflowTopScreen);
         const disp = totalGapSize + spaceLeft;
+        if (!Number.isFinite(spaceLeft) || !Number.isFinite(disp)) {
+            return {
+                status: 'inconclusive',
+                reason: 'degenerate_or_nonfinite_geometry',
+                missingDetail: `Folga ou deslocamento coordenado não-finito em anchorPos=${anchorPos}.`,
+                ...buildHeightEstimateMeta(),
+            };
+        }
 
         return {
             status: 'accepted',

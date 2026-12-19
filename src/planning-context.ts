@@ -31,6 +31,54 @@ export type CoordinatedRowMeta = {
     boundaries: CoordinatedRowBoundaryRecord[];
 };
 
+export type CoordinatedRowConclusion =
+    | 'transport'
+    | 'row_transport'
+    | 'boundary_accepted'
+    | 'contained'
+    | 'conclusive_impediment'
+    | 'inconclusive';
+
+export type CoordinatedRowSufficiency =
+    | 'resolved'
+    | 'pending_remaining_parcels'
+    | 'refused'
+    | 'open';
+
+export type CoordinatedRowEvaluationRecord<TOutcome = any> = {
+    tablePos: number;
+    rowPos: number;
+    rowEnd: number;
+    rowIndex: number;
+    scopePos: number;
+    existingRowIntrapars: number;
+    prevBoundaryCount: number;
+    conclusion: CoordinatedRowConclusion;
+    sufficiency: CoordinatedRowSufficiency;
+    reason: string;
+    detail?: string;
+    estimatedRowHeight?: number;
+    exceedsUsableHeight?: boolean;
+    reusedCount: number;
+    fingerprint: EvaluationContextFingerprint;
+    outcome: TOutcome;
+};
+
+export type OpenRowEvaluationRecord = {
+    tablePos: number;
+    rowPos: number;
+    rowEnd: number;
+    rowIndex: number;
+    reason: string;
+    missingDetail: string;
+    existingBoundariesCount: number;
+    estimatedRowHeight?: number;
+    exceedsUsableHeight?: boolean;
+    targetNeutralY: number;
+    lastBreakPos: number;
+    contextEpoch: number;
+};
+
 export type TableEntryRecord = {
     tablePos: number;
     kind: 'table_cell_start_transport' | 'table_integral_transport';
@@ -154,6 +202,8 @@ export class PlanningContext {
     }>();
     public readonly blockedRegions: BlockedRegionRecord[] = [];
     public readonly refusedUnitContinuities: RefusedUnitContinuityRecord[] = [];
+    public readonly rowEvaluations = new Map<number, CoordinatedRowEvaluationRecord>();
+    public readonly openRowEvaluations: OpenRowEvaluationRecord[] = [];
 
     public targetNeutralY: number;
     private _contextEpoch = 0;
@@ -236,6 +286,71 @@ export class PlanningContext {
             Math.abs(this.targetNeutralY - fp.targetNeutralY) < 1e-6 &&
             this.getLastBreakPos() === fp.lastBreakPos &&
             Math.abs(this.getPlannedDisplacementBefore(scopePos, false) - fp.plannedDispAtScope) < 1e-6
+        );
+    }
+
+    public getValidRowEvaluation<TOutcome = any>(
+        rowPos: number,
+        scopePos: number,
+        existingRowIntrapars: number
+    ): CoordinatedRowEvaluationRecord<TOutcome> | null {
+        const existing = this.rowEvaluations.get(rowPos);
+        if (!existing) return null;
+        if (existing.conclusion === 'inconclusive') return null;
+        // Reaproveitamento estrito na mesma época contextual e mesmas pré-condições da linha (sem reuso entre épocas)
+        if (existing.fingerprint.contextEpoch !== this._contextEpoch) return null;
+        if (existing.scopePos !== scopePos) return null;
+        if (existing.existingRowIntrapars !== existingRowIntrapars) return null;
+        const currentPrevBoundaries = this.intrarowTableMeta.get(existing.tablePos)?.rows?.get(rowPos)?.boundaries.length ?? 0;
+        if (existing.prevBoundaryCount !== currentPrevBoundaries) return null;
+        if (
+            Math.abs(this.targetNeutralY - existing.fingerprint.targetNeutralY) >= 1e-6 ||
+            this.getLastBreakPos() !== existing.fingerprint.lastBreakPos ||
+            Math.abs(this.getPlannedDisplacementBefore(scopePos, false) - existing.fingerprint.plannedDispAtScope) >= 1e-6
+        ) {
+            return null;
+        }
+        return existing as CoordinatedRowEvaluationRecord<TOutcome>;
+    }
+
+    public recordRowEvaluation<TOutcome = any>(
+        record: Omit<CoordinatedRowEvaluationRecord<TOutcome>, 'reusedCount' | 'prevBoundaryCount'>
+    ): CoordinatedRowEvaluationRecord<TOutcome> {
+        const prevBoundaryCount = this.intrarowTableMeta.get(record.tablePos)?.rows?.get(record.rowPos)?.boundaries.length ?? 0;
+        const stored: CoordinatedRowEvaluationRecord<TOutcome> = {
+            ...record,
+            prevBoundaryCount,
+            reusedCount: 0,
+        };
+        this.rowEvaluations.set(record.rowPos, stored);
+        return stored;
+    }
+
+    public recordOpenRowEvaluation(
+        params: Omit<OpenRowEvaluationRecord, 'targetNeutralY' | 'lastBreakPos' | 'contextEpoch'>
+    ): void {
+        const lastBreak = this.getLastBreakPos();
+        const alreadyOpenInContext = this.openRowEvaluations.some(o =>
+            o.rowPos === params.rowPos &&
+            o.reason === params.reason &&
+            Math.abs(o.targetNeutralY - this.targetNeutralY) < 0.01 &&
+            o.lastBreakPos === lastBreak
+        );
+        if (alreadyOpenInContext) return;
+        this.openRowEvaluations.push({
+            ...params,
+            targetNeutralY: this.targetNeutralY,
+            lastBreakPos: lastBreak,
+            contextEpoch: this._contextEpoch,
+        });
+    }
+
+    public hasOpenRowEvaluationInCurrentContext(rowPos: number): boolean {
+        const lastBreak = this.getLastBreakPos();
+        return this.openRowEvaluations.some(o =>
+            o.rowPos === rowPos &&
+            Math.abs(o.targetNeutralY - this.targetNeutralY) < 0.01 &&
+            o.lastBreakPos === lastBreak
         );
     }
 
@@ -476,6 +591,20 @@ export class PlanningContext {
         }
 
         const revertedBreaksCount = beforeCount - this.breaks.length;
+        if (scope.kind === 'row_intrarow') {
+            if (scope.rowPos !== undefined) {
+                const existingEval = this.rowEvaluations.get(scope.rowPos);
+                if (existingEval && existingEval.conclusion !== 'conclusive_impediment') {
+                    this.rowEvaluations.delete(scope.rowPos);
+                }
+            } else {
+                for (const [rPos, ev] of this.rowEvaluations.entries()) {
+                    if (ev.tablePos === scope.tablePos && ev.conclusion !== 'conclusive_impediment') {
+                        this.rowEvaluations.delete(rPos);
+                    }
+                }
+            }
+        }
         this._contextEpoch++;
 
         return {
