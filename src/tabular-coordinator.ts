@@ -1,6 +1,8 @@
 import type { BreakCandidate, BreakDecision, LayoutDiagnostic } from './types';
 import {
     CoordinatedRowBoundaryRecord,
+    CoordinatedRowConclusion,
+    CoordinatedRowSufficiency,
     EvaluationContextFingerprint,
     PlanningContext,
 } from './planning-context';
@@ -14,6 +16,34 @@ export type CoordinatedIntrarowOutcome =
     | { status: 'accepted'; kind: 'transport'; decision: BreakDecision }
     | { status: 'accepted'; kind: 'row_transport'; decision: BreakDecision }
     | { status: 'accepted'; kind: 'intrarow'; decision: BreakDecision; boundaryRecord: CoordinatedRowBoundaryRecord }
+    | {
+        status: 'contained';
+        reason: 'no_overflow' | 'remaining_parcels_contained';
+        existingBoundariesCount: number;
+        measuredCellCount: number;
+        sheetBottomScreen: number;
+    }
+    | {
+        status: 'conclusive_impediment';
+        reason:
+            | 'indivisible_unit_exceeds_usable_height'
+            | 'unresolvable_first_unit_overflow'
+            | 'invalid_anchor_after_overflow';
+        message: string;
+        failingCellIndex?: number;
+    }
+    | {
+        status: 'inconclusive';
+        reason:
+            | 'unavailable_row_target'
+            | 'unavailable_cell_dom'
+            | 'unavailable_para_dom'
+            | 'degenerate_or_nonfinite_geometry'
+            | 'non_finite_displacement';
+        missingDetail: string;
+        estimatedRowHeight?: number;
+        exceedsUsableHeight?: boolean;
+    }
     | { status: 'limit_exceeded'; message: string }
     | { status: 'none' };
 
@@ -45,7 +75,28 @@ export type TabularBreakPlan = {
 };
 
 export type FlatSingleRowEvaluationOutcome =
-    | { kind: 'accepted'; plan: TabularBreakPlan }
+    | { kind: 'accepted'; plan: TabularBreakPlan; reusedEvaluation?: boolean }
+    | {
+        kind: 'contained';
+        rowPos: number;
+        rowEnd: number;
+        advanceToPos: number;
+        existingBoundariesCount: number;
+        reason: 'no_overflow' | 'remaining_parcels_contained';
+        reusedEvaluation?: boolean;
+    }
+    | {
+        kind: 'inconclusive';
+        rowPos: number;
+        rowEnd: number;
+        advanceToPos: number;
+        existingBoundariesCount: number;
+        reason: string;
+        missingDetail: string;
+        estimatedRowHeight?: number;
+        exceedsUsableHeight?: boolean;
+        reusedEvaluation?: boolean;
+    }
     | {
         kind: 'blocked';
         didRollback: boolean;
@@ -53,10 +104,30 @@ export type FlatSingleRowEvaluationOutcome =
         diagnosticMessage: string | null;
         blockStart: number;
         blockEnd: number;
+        reusedEvaluation?: boolean;
     };
 
 export type TabularStepResolution =
     | { kind: 'proceed_with_plan'; plan: TabularBreakPlan }
+    | {
+        kind: 'contained_advance';
+        advanceToPos: number;
+        rowPos: number;
+        rowEnd: number;
+        existingBoundariesCount: number;
+        reason: string;
+    }
+    | {
+        kind: 'inconclusive_advance';
+        advanceToPos: number;
+        rowPos: number;
+        rowEnd: number;
+        existingBoundariesCount: number;
+        reason: string;
+        missingDetail: string;
+        estimatedRowHeight?: number;
+        exceedsUsableHeight?: boolean;
+    }
     | { kind: 'blocked_advance'; advanceToPos: number; blockStart: number; blockEnd: number }
     | { kind: 'manual_preemption'; neutralY: number; atPendingManual: boolean; blockStart?: number; blockEnd?: number };
 
@@ -95,6 +166,310 @@ export interface TabularAdapter {
  * e recuperação de decisões estagnadas em tabelas multilinha sob política canônica.
  */
 export class TabularCoordinator {
+    private evaluateCoordinatedOutcomeCached(
+        ctx: PlanningContext,
+        adapter: TabularAdapter,
+        candidate: BreakCandidate,
+        tablePos: number,
+        rowPos: number,
+        rowEnd: number,
+        rowIndex: number,
+        scopePos: number,
+        existingRowIntrapars: number,
+        fingerprint: EvaluationContextFingerprint,
+        targetRow?: CoordinatedRowTarget
+    ): { outcome: CoordinatedIntrarowOutcome; reused: boolean } {
+        const cached = ctx.getValidRowEvaluation<CoordinatedIntrarowOutcome>(
+            rowPos,
+            scopePos,
+            existingRowIntrapars
+        );
+        if (cached) {
+            cached.reusedCount += 1;
+            return { outcome: cached.outcome, reused: true };
+        }
+
+        const outcome = adapter.resolveCoordinatedIntrarowBreak(candidate, existingRowIntrapars, targetRow);
+        let conclusion: CoordinatedRowConclusion;
+        let sufficiency: CoordinatedRowSufficiency;
+        let reason: string;
+        let detail: string | undefined;
+        let estimatedRowHeight: number | undefined;
+        let exceedsUsableHeight: boolean | undefined;
+
+        if (outcome.status === 'accepted') {
+            if (outcome.kind === 'transport') {
+                conclusion = 'transport';
+                sufficiency = 'pending_remaining_parcels';
+                reason = 'table_cell_start_transport';
+            } else if (outcome.kind === 'row_transport') {
+                conclusion = 'row_transport';
+                sufficiency = 'pending_remaining_parcels';
+                reason = 'natural_table_row';
+            } else {
+                conclusion = 'boundary_accepted';
+                sufficiency = 'pending_remaining_parcels';
+                reason = `boundary_idx_${outcome.boundaryRecord.boundaryIdx}`;
+            }
+        } else if (outcome.status === 'contained') {
+            conclusion = 'contained';
+            sufficiency = 'resolved';
+            reason = outcome.reason;
+        } else if (outcome.status === 'inconclusive') {
+            conclusion = 'inconclusive';
+            sufficiency = 'open';
+            reason = outcome.reason;
+            detail = outcome.missingDetail;
+            estimatedRowHeight = outcome.estimatedRowHeight;
+            exceedsUsableHeight = outcome.exceedsUsableHeight;
+        } else if (outcome.status === 'limit_exceeded') {
+            conclusion = 'conclusive_impediment';
+            sufficiency = 'refused';
+            reason = 'boundary_limit_exceeded';
+            detail = outcome.message;
+        } else if (outcome.status === 'conclusive_impediment') {
+            conclusion = 'conclusive_impediment';
+            sufficiency = 'refused';
+            reason = outcome.reason;
+            detail = outcome.message;
+        } else {
+            conclusion = 'conclusive_impediment';
+            sufficiency = 'refused';
+            reason = 'legacy_none_blocked';
+        }
+
+        ctx.recordRowEvaluation({
+            tablePos,
+            rowPos,
+            rowEnd,
+            rowIndex,
+            scopePos,
+            existingRowIntrapars,
+            conclusion,
+            sufficiency,
+            reason,
+            detail,
+            estimatedRowHeight,
+            exceedsUsableHeight,
+            fingerprint,
+            outcome,
+        });
+
+        return { outcome, reused: false };
+    }
+
+    private finalizeNonAcceptedRowOutcome(params: {
+        ctx: PlanningContext;
+        coordOutcome: Exclude<CoordinatedIntrarowOutcome, { status: 'accepted' }>;
+        reusedEvaluation: boolean;
+        tableStart: number;
+        tableEnd: number;
+        rowPos: number;
+        rowEnd: number;
+        rowIndex: number;
+        existingRowIntrapars: number;
+        blockStart: number;
+        blockEnd: number;
+        advanceToPos: number;
+        isMultiRow: boolean;
+    }): FlatSingleRowEvaluationOutcome {
+        const {
+            ctx,
+            coordOutcome,
+            reusedEvaluation,
+            tableStart,
+            tableEnd,
+            rowPos,
+            rowEnd,
+            rowIndex,
+            existingRowIntrapars,
+            blockStart,
+            blockEnd,
+            advanceToPos,
+            isMultiRow,
+        } = params;
+
+        const clearUnbackedEntries = () => {
+            if (existingRowIntrapars > 0) return;
+            if (rowIndex === 0 && !ctx.breaks.some(b => b.pos === tableStart)) {
+                ctx.tableEntries.delete(tableStart);
+            }
+            if (isMultiRow && !ctx.breaks.some(b => b.pos === rowPos)) {
+                ctx.rowEntries.delete(rowPos);
+            }
+        };
+
+        if (coordOutcome.status === 'contained') {
+            clearUnbackedEntries();
+            return {
+                kind: 'contained',
+                rowPos,
+                rowEnd,
+                advanceToPos,
+                existingBoundariesCount: coordOutcome.existingBoundariesCount,
+                reason: coordOutcome.reason,
+                reusedEvaluation,
+            };
+        }
+
+        if (coordOutcome.status === 'inconclusive') {
+            clearUnbackedEntries();
+            return {
+                kind: 'inconclusive',
+                rowPos,
+                rowEnd,
+                advanceToPos,
+                existingBoundariesCount: existingRowIntrapars,
+                reason: coordOutcome.reason,
+                missingDetail: coordOutcome.missingDetail,
+                estimatedRowHeight: coordOutcome.estimatedRowHeight,
+                exceedsUsableHeight: coordOutcome.exceedsUsableHeight,
+                reusedEvaluation,
+            };
+        }
+
+        let didRollback = false;
+        let revertedBreaksCount = 0;
+        let diagnosticMessage: string | null = null;
+        const isConclusiveImpediment =
+            coordOutcome.status === 'limit_exceeded' || coordOutcome.status === 'conclusive_impediment';
+        if (isConclusiveImpediment || existingRowIntrapars > 0) {
+            const rev = ctx.revertScope(
+                isMultiRow
+                    ? { kind: 'row_intrarow', tablePos: tableStart, tableEnd, rowPos, rowEnd, rowIndex }
+                    : { kind: 'row_intrarow', tablePos: tableStart, tableEnd }
+            );
+            revertedBreaksCount = rev.revertedBreaksCount;
+            didRollback = rev.revertedBreaksCount > 0 || isConclusiveImpediment;
+            if (coordOutcome.status === 'limit_exceeded' || coordOutcome.status === 'conclusive_impediment') {
+                diagnosticMessage = coordOutcome.message;
+            }
+        } else {
+            clearUnbackedEntries();
+        }
+
+        return {
+            kind: 'blocked',
+            didRollback,
+            revertedBreaksCount,
+            diagnosticMessage,
+            blockStart,
+            blockEnd,
+            reusedEvaluation,
+        };
+    }
+
+    private resolveEvalOutcomeToStepResolution(params: {
+        ctx: PlanningContext;
+        evalOutcome: FlatSingleRowEvaluationOutcome;
+        policyDecision: BreakDecision;
+        fallbackCode: string;
+        tableStart: number;
+        rowIndex: number;
+        diagnostics: LayoutDiagnostic[];
+        atPendingManual: boolean;
+        neutralY: number;
+        guardManualStep: (target: number) => number;
+        pos: number;
+    }): TabularStepResolution {
+        const {
+            ctx,
+            evalOutcome,
+            policyDecision,
+            fallbackCode,
+            tableStart,
+            rowIndex,
+            diagnostics,
+            atPendingManual,
+            neutralY,
+            guardManualStep,
+            pos,
+        } = params;
+
+        if (evalOutcome.kind === 'accepted') {
+            return { kind: 'proceed_with_plan', plan: evalOutcome.plan };
+        }
+
+        if (evalOutcome.kind === 'contained') {
+            if (atPendingManual) {
+                return { kind: 'manual_preemption', neutralY, atPendingManual: true };
+            }
+            return {
+                kind: 'contained_advance',
+                advanceToPos: guardManualStep(Math.max(pos + 1, evalOutcome.advanceToPos)),
+                rowPos: evalOutcome.rowPos,
+                rowEnd: evalOutcome.rowEnd,
+                existingBoundariesCount: evalOutcome.existingBoundariesCount,
+                reason: evalOutcome.reason,
+            };
+        }
+
+        if (evalOutcome.kind === 'inconclusive') {
+            if (!ctx.hasOpenRowEvaluationInCurrentContext(evalOutcome.rowPos)) {
+                diagnostics.push({
+                    code: 'ROW_EVALUATION_INCONCLUSIVE',
+                    pos: evalOutcome.rowPos,
+                    message: `${evalOutcome.reason}: ${evalOutcome.missingDetail}`,
+                });
+            }
+            ctx.recordOpenRowEvaluation({
+                tablePos: tableStart,
+                rowPos: evalOutcome.rowPos,
+                rowEnd: evalOutcome.rowEnd,
+                rowIndex,
+                reason: evalOutcome.reason,
+                missingDetail: evalOutcome.missingDetail,
+                existingBoundariesCount: evalOutcome.existingBoundariesCount,
+                estimatedRowHeight: evalOutcome.estimatedRowHeight,
+                exceedsUsableHeight: evalOutcome.exceedsUsableHeight,
+            });
+            if (atPendingManual) {
+                return { kind: 'manual_preemption', neutralY, atPendingManual: true };
+            }
+            return {
+                kind: 'inconclusive_advance',
+                advanceToPos: guardManualStep(Math.max(pos + 1, evalOutcome.advanceToPos)),
+                rowPos: evalOutcome.rowPos,
+                rowEnd: evalOutcome.rowEnd,
+                existingBoundariesCount: evalOutcome.existingBoundariesCount,
+                reason: evalOutcome.reason,
+                missingDetail: evalOutcome.missingDetail,
+                estimatedRowHeight: evalOutcome.estimatedRowHeight,
+                exceedsUsableHeight: evalOutcome.exceedsUsableHeight,
+            };
+        }
+
+        if (!ctx.isRegionBlockedInCurrentContext(evalOutcome.blockStart, evalOutcome.blockEnd)) {
+            diagnostics.push({
+                code: policyDecision.code || 'BLOCKED',
+                pos: policyDecision.pos,
+                message: evalOutcome.diagnosticMessage || policyDecision.reasons.join(', '),
+            });
+        }
+        ctx.recordBlockedRegion(evalOutcome.blockStart, evalOutcome.blockEnd);
+        ctx.recordRefusedUnitContinuity({
+            unitPos: evalOutcome.blockStart,
+            unitEnd: evalOutcome.blockEnd,
+            reason: evalOutcome.diagnosticMessage || policyDecision.code || fallbackCode,
+            revertedInternalSplits: evalOutcome.revertedBreaksCount,
+        });
+        if (atPendingManual) {
+            return {
+                kind: 'manual_preemption',
+                neutralY,
+                atPendingManual: true,
+                blockStart: evalOutcome.blockStart,
+                blockEnd: evalOutcome.blockEnd,
+            };
+        }
+        return {
+            kind: 'blocked_advance',
+            advanceToPos: guardManualStep(Math.max(pos + 1, evalOutcome.blockEnd)),
+            blockStart: evalOutcome.blockStart,
+            blockEnd: evalOutcome.blockEnd,
+        };
+    }
+
     /** Avalia ou reverte tabela plana 1×N sob o contexto planejado atual. */
     public evaluateOrRevertFlatSingleRow(
         ctx: PlanningContext,
@@ -142,13 +517,27 @@ export class TabularCoordinator {
         ).length;
         ctx.ensureTableEntryTarget(tableStart);
 
+        const rowPos = tableStart + 1;
+        const rowEnd = tableEnd - 1;
         const fingerprint = ctx.captureFingerprint(tableStart);
-        const coordOutcome = adapter.resolveCoordinatedIntrarowBreak(candidate, existingRowIntrapars);
+        const { outcome: coordOutcome, reused } = this.evaluateCoordinatedOutcomeCached(
+            ctx,
+            adapter,
+            candidate,
+            tableStart,
+            rowPos,
+            rowEnd,
+            0,
+            tableStart,
+            existingRowIntrapars,
+            fingerprint
+        );
 
         if (coordOutcome.status === 'accepted') {
             if (coordOutcome.kind === 'transport' || coordOutcome.kind === 'row_transport') {
                 return {
                     kind: 'accepted',
+                    reusedEvaluation: reused,
                     plan: {
                         decision: coordOutcome.decision,
                         fingerprint,
@@ -163,6 +552,7 @@ export class TabularCoordinator {
 
             return {
                 kind: 'accepted',
+                reusedEvaluation: reused,
                 plan: {
                     decision: coordOutcome.decision,
                     fingerprint,
@@ -177,32 +567,21 @@ export class TabularCoordinator {
             };
         }
 
-        let didRollback = false;
-        let revertedBreaksCount = 0;
-        let diagnosticMessage: string | null = null;
-        if (coordOutcome.status === 'limit_exceeded' || existingRowIntrapars > 0) {
-            const rev = ctx.revertScope({
-                kind: 'row_intrarow',
-                tablePos: tableStart,
-                tableEnd,
-            });
-            revertedBreaksCount = rev.revertedBreaksCount;
-            didRollback = rev.revertedBreaksCount > 0 || coordOutcome.status === 'limit_exceeded';
-            if (coordOutcome.status === 'limit_exceeded') {
-                diagnosticMessage = coordOutcome.message;
-            }
-        } else if (!ctx.breaks.some(b => b.pos === tableStart)) {
-            ctx.tableEntries.delete(tableStart);
-        }
-
-        return {
-            kind: 'blocked',
-            didRollback,
-            revertedBreaksCount,
-            diagnosticMessage,
+        return this.finalizeNonAcceptedRowOutcome({
+            ctx,
+            coordOutcome,
+            reusedEvaluation: reused,
+            tableStart,
+            tableEnd,
+            rowPos,
+            rowEnd,
+            rowIndex: 0,
+            existingRowIntrapars,
             blockStart: tableStart,
             blockEnd: tableEnd,
-        };
+            advanceToPos: tableEnd,
+            isMultiRow: false,
+        });
     }
 
     /** Avalia ou reverte uma linha específica de tabela plana M×N sob o contexto planejado atual. */
@@ -250,12 +629,25 @@ export class TabularCoordinator {
 
         const scopePos = rowIndex === 0 ? tableStart : rowPos;
         const fingerprint = ctx.captureFingerprint(scopePos);
-        const coordOutcome = adapter.resolveCoordinatedIntrarowBreak(candidate, existingRowIntrapars, targetRow);
+        const { outcome: coordOutcome, reused } = this.evaluateCoordinatedOutcomeCached(
+            ctx,
+            adapter,
+            candidate,
+            tableStart,
+            rowPos,
+            rowEnd,
+            rowIndex,
+            scopePos,
+            existingRowIntrapars,
+            fingerprint,
+            targetRow
+        );
 
         if (coordOutcome.status === 'accepted') {
             if (coordOutcome.kind === 'transport') {
                 return {
                     kind: 'accepted',
+                    reusedEvaluation: reused,
                     plan: {
                         decision: coordOutcome.decision,
                         fingerprint,
@@ -270,6 +662,7 @@ export class TabularCoordinator {
             if (coordOutcome.kind === 'row_transport') {
                 return {
                     kind: 'accepted',
+                    reusedEvaluation: reused,
                     plan: {
                         decision: coordOutcome.decision,
                         fingerprint,
@@ -283,6 +676,7 @@ export class TabularCoordinator {
             }
             return {
                 kind: 'accepted',
+                reusedEvaluation: reused,
                 plan: {
                     decision: coordOutcome.decision,
                     fingerprint,
@@ -300,41 +694,22 @@ export class TabularCoordinator {
             };
         }
 
-        let didRollback = false;
-        let revertedBreaksCount = 0;
-        let diagnosticMessage: string | null = null;
-        if (coordOutcome.status === 'limit_exceeded' || existingRowIntrapars > 0) {
-            const rev = ctx.revertScope({
-                kind: 'row_intrarow',
-                tablePos: tableStart,
-                tableEnd,
-                rowPos,
-                rowEnd,
-                rowIndex,
-            });
-            revertedBreaksCount = rev.revertedBreaksCount;
-            didRollback = rev.revertedBreaksCount > 0 || coordOutcome.status === 'limit_exceeded';
-            if (coordOutcome.status === 'limit_exceeded') {
-                diagnosticMessage = coordOutcome.message;
-            }
-        } else {
-            if (rowIndex === 0 && !ctx.breaks.some(b => b.pos === tableStart)) {
-                ctx.tableEntries.delete(tableStart);
-            }
-            if (!ctx.breaks.some(b => b.pos === rowPos)) {
-                ctx.rowEntries.delete(rowPos);
-            }
-        }
-
-        const blockEnd = rowIndex === tableNode.childCount - 1 ? tableEnd : rowEnd;
-        return {
-            kind: 'blocked',
-            didRollback,
-            revertedBreaksCount,
-            diagnosticMessage,
+        const rowAdvanceEnd = rowIndex === tableNode.childCount - 1 ? tableEnd : rowEnd;
+        return this.finalizeNonAcceptedRowOutcome({
+            ctx,
+            coordOutcome,
+            reusedEvaluation: reused,
+            tableStart,
+            tableEnd,
+            rowPos,
+            rowEnd,
+            rowIndex,
+            existingRowIntrapars,
             blockStart: rowPos,
-            blockEnd,
-        };
+            blockEnd: rowAdvanceEnd,
+            advanceToPos: rowAdvanceEnd,
+            isMultiRow: true,
+        });
     }
 
     /** Trata decisão tabular inicial (aceita ou bloqueada) sob política unificada e contexto planejado. */
@@ -437,39 +812,19 @@ export class TabularCoordinator {
             candidate.map.width >= 2
         ) {
             const flatEval = this.evaluateOrRevertFlatSingleRow(ctx, adapter, candidate, true);
-            if (flatEval.kind === 'accepted') {
-                return { kind: 'proceed_with_plan', plan: flatEval.plan };
-            }
-
-            if (!ctx.isRegionBlockedInCurrentContext(flatEval.blockStart, flatEval.blockEnd)) {
-                diagnostics.push({
-                    code: initialDecision.code || 'BLOCKED',
-                    pos: initialDecision.pos,
-                    message: flatEval.diagnosticMessage || initialDecision.reasons.join(', '),
-                });
-            }
-            ctx.recordBlockedRegion(flatEval.blockStart, flatEval.blockEnd);
-            ctx.recordRefusedUnitContinuity({
-                unitPos: flatEval.blockStart,
-                unitEnd: flatEval.blockEnd,
-                reason: flatEval.diagnosticMessage || initialDecision.code || 'ROWSPAN_GROUP_EXCEEDS_PAGE',
-                revertedInternalSplits: flatEval.revertedBreaksCount,
+            return this.resolveEvalOutcomeToStepResolution({
+                ctx,
+                evalOutcome: flatEval,
+                policyDecision: initialDecision,
+                fallbackCode: 'ROWSPAN_GROUP_EXCEEDS_PAGE',
+                tableStart: tablePos,
+                rowIndex: 0,
+                diagnostics,
+                atPendingManual,
+                neutralY,
+                guardManualStep,
+                pos,
             });
-            if (atPendingManual) {
-                return {
-                    kind: 'manual_preemption',
-                    neutralY,
-                    atPendingManual: true,
-                    blockStart: flatEval.blockStart,
-                    blockEnd: flatEval.blockEnd,
-                };
-            }
-            return {
-                kind: 'blocked_advance',
-                advanceToPos: guardManualStep(Math.max(pos + 1, flatEval.blockEnd)),
-                blockStart: flatEval.blockStart,
-                blockEnd: flatEval.blockEnd,
-            };
         }
 
         // 3. Especialização coordenada por linha em tabela plana M×N (sem transporte integral M×N)
@@ -481,39 +836,20 @@ export class TabularCoordinator {
             adapter.isEligibleFlatMultiRowMultiCellTable?.(candidate, adapter.admittedMarks)
         ) {
             const multiEval = this.evaluateOrRevertFlatMultiRow(ctx, adapter, candidate);
-            if (multiEval.kind === 'accepted') {
-                return { kind: 'proceed_with_plan', plan: multiEval.plan };
-            }
-
-            if (!ctx.isRegionBlockedInCurrentContext(multiEval.blockStart, multiEval.blockEnd)) {
-                diagnostics.push({
-                    code: initialDecision.code || 'BLOCKED',
-                    pos: initialDecision.pos,
-                    message: multiEval.diagnosticMessage || initialDecision.reasons.join(', '),
-                });
-            }
-            ctx.recordBlockedRegion(multiEval.blockStart, multiEval.blockEnd);
-            ctx.recordRefusedUnitContinuity({
-                unitPos: multiEval.blockStart,
-                unitEnd: multiEval.blockEnd,
-                reason: multiEval.diagnosticMessage || initialDecision.code || 'TABLE_INTRAROW_UNSUPPORTED',
-                revertedInternalSplits: multiEval.revertedBreaksCount,
+            const targetRow = adapter.resolveRowTargetFromCandidate?.(candidate);
+            return this.resolveEvalOutcomeToStepResolution({
+                ctx,
+                evalOutcome: multiEval,
+                policyDecision: initialDecision,
+                fallbackCode: 'TABLE_INTRAROW_UNSUPPORTED',
+                tableStart: tablePos,
+                rowIndex: targetRow?.rowIndex ?? 0,
+                diagnostics,
+                atPendingManual,
+                neutralY,
+                guardManualStep,
+                pos,
             });
-            if (atPendingManual) {
-                return {
-                    kind: 'manual_preemption',
-                    neutralY,
-                    atPendingManual: true,
-                    blockStart: multiEval.blockStart,
-                    blockEnd: multiEval.blockEnd,
-                };
-            }
-            return {
-                kind: 'blocked_advance',
-                advanceToPos: guardManualStep(Math.max(pos + 1, multiEval.blockEnd)),
-                blockStart: multiEval.blockStart,
-                blockEnd: multiEval.blockEnd,
-            };
         }
 
         // 4. Bloqueio tabular fora das especializações admitidas (ex.: spans != 1, headers, aninhamento)
@@ -624,32 +960,20 @@ export class TabularCoordinator {
             adapter.isEligibleFlatMultiRowMultiCellTable?.(recoveredCandidate, adapter.admittedMarks)
         ) {
             const multiEval = this.evaluateOrRevertFlatMultiRow(ctx, adapter, recoveredCandidate);
-            if (multiEval.kind === 'accepted') {
-                return { kind: 'proceed_with_plan', plan: multiEval.plan };
-            }
-            if (!ctx.isRegionBlockedInCurrentContext(multiEval.blockStart, multiEval.blockEnd)) {
-                diagnostics.push({
-                    code: blockedPolicyDecision.code,
-                    pos: blockedPolicyDecision.pos,
-                    message: multiEval.diagnosticMessage || blockedPolicyDecision.reasons.join(', '),
-                });
-            }
-            ctx.recordBlockedRegion(multiEval.blockStart, multiEval.blockEnd);
-            ctx.recordRefusedUnitContinuity({
-                unitPos: multiEval.blockStart,
-                unitEnd: multiEval.blockEnd,
-                reason: multiEval.diagnosticMessage || blockedPolicyDecision.code,
-                revertedInternalSplits: multiEval.revertedBreaksCount,
+            const targetRow = adapter.resolveRowTargetFromCandidate?.(recoveredCandidate);
+            return this.resolveEvalOutcomeToStepResolution({
+                ctx,
+                evalOutcome: multiEval,
+                policyDecision: blockedPolicyDecision,
+                fallbackCode: blockedPolicyDecision.code,
+                tableStart: tablePos!,
+                rowIndex: targetRow?.rowIndex ?? 0,
+                diagnostics,
+                atPendingManual,
+                neutralY,
+                guardManualStep,
+                pos,
             });
-            if (atPendingManual) {
-                return { kind: 'manual_preemption', neutralY, atPendingManual: true, blockStart: multiEval.blockStart, blockEnd: multiEval.blockEnd };
-            }
-            return {
-                kind: 'blocked_advance',
-                advanceToPos: guardManualStep(Math.max(pos + 1, multiEval.blockEnd)),
-                blockStart: multiEval.blockStart,
-                blockEnd: multiEval.blockEnd,
-            };
         }
 
         if (blockedPolicyDecision) {
