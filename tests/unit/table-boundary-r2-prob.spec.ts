@@ -1,3 +1,4 @@
+import { expectOversizedUnitRefusals, mockOversizedRowBlocks } from './row-refusal-geometry';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { Editor, Extension, Node } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
@@ -234,6 +235,8 @@ describe('R2-PROB-01 & R2-PROB-02 — Discriminating Complement', () => {
             const tableEnd = tableNode.nodeSize;
             const row1Start = 1 + tableNode.firstChild!.nodeSize;
 
+            mockOversizedRowBlocks(editor, row1Start, { top: 140, bottom: 1160 }, getAppliedDisplacement);
+
             vi.spyOn(editor.view, 'coordsAtPos').mockImplementation((pos: number) => {
                 const disp = getAppliedDisplacement(pos);
                 if (pos < row1Start) return { top: 96 + disp, bottom: 130 + disp, left: 96, right: 720 };
@@ -245,6 +248,7 @@ describe('R2-PROB-01 & R2-PROB-02 — Discriminating Complement', () => {
             });
 
             const snap = await whenLayoutStable(editor);
+            expectOversizedUnitRefusals(snap);
             expect(snap.diagnostics.some((d) => d.code === 'LAYOUT_DEGENERATE_COORDS')).toBe(false);
             expect(snap.breaks.some((b) => b.origin === 'automatic' && b.pos === tableEnd + 1)).toBe(true);
         } finally {

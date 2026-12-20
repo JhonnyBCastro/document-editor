@@ -1,3 +1,4 @@
+import { expectOversizedUnitRefusals, mockOversizedRowBlocks } from './row-refusal-geometry';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { Editor, Extension, Node } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
@@ -251,6 +252,8 @@ describe('ED-TABLE-BOUNDARY-INV-001 — Table Structural Boundaries & Progress',
             const row1Start = 1 + tableNode.firstChild!.nodeSize;
             let coordsCalls = 0;
 
+            mockOversizedRowBlocks(editor, row1Start, { top: 140, bottom: 1150 }, getAppliedDisplacement);
+
             vi.spyOn(editor.view, 'coordsAtPos').mockImplementation((pos: number) => {
                 coordsCalls++;
                 const disp = getAppliedDisplacement(pos);
@@ -268,6 +271,7 @@ describe('ED-TABLE-BOUNDARY-INV-001 — Table Structural Boundaries & Progress',
             });
 
             const snap = await whenLayoutStable(editor);
+            expectOversizedUnitRefusals(snap);
             const blockedDiags = snap.diagnostics.filter((d) => d.code === 'TABLE_INTRAROW_UNSUPPORTED');
             expect(blockedDiags).toHaveLength(1);
             expect(snap.diagnostics.filter((d) => d.code === 'LAYOUT_ITERATION_LIMIT')).toHaveLength(0);
@@ -298,6 +302,8 @@ describe('ED-TABLE-BOUNDARY-INV-001 — Table Structural Boundaries & Progress',
             const tableEnd = tableNode.nodeSize;
             const row1Start = 1 + tableNode.firstChild!.nodeSize;
             const manualPos = tableEnd;
+            mockOversizedRowBlocks(editor, row1Start, { top: 140, bottom: 1130 }, getAppliedDisplacement);
+
             vi.spyOn(editor.view, 'coordsAtPos').mockImplementation((pos: number) => {
                 const disp = getAppliedDisplacement(pos);
                 if (pos < row1Start) {
@@ -311,6 +317,7 @@ describe('ED-TABLE-BOUNDARY-INV-001 — Table Structural Boundaries & Progress',
             });
 
             const snap = await whenLayoutStable(editor);
+            expectOversizedUnitRefusals(snap);
             expect(snap.diagnostics.some((d) => d.code === 'TABLE_INTRAROW_UNSUPPORTED')).toBe(true);
             const manualBreak = snap.breaks.find((b) => b.origin === 'manual');
             expect(manualBreak).toBeDefined();
@@ -340,6 +347,8 @@ describe('ED-TABLE-BOUNDARY-INV-001 — Table Structural Boundaries & Progress',
             const row1Start = 1 + tableNode.firstChild!.nodeSize;
             const measuredPositions: number[] = [];
 
+            mockOversizedRowBlocks(editor, row1Start, { top: 140, bottom: 1160 }, getAppliedDisplacement);
+
             vi.spyOn(editor.view, 'coordsAtPos').mockImplementation((pos: number) => {
                 measuredPositions.push(pos);
                 const disp = getAppliedDisplacement(pos);
@@ -355,6 +364,7 @@ describe('ED-TABLE-BOUNDARY-INV-001 — Table Structural Boundaries & Progress',
             });
 
             const snap = await whenLayoutStable(editor);
+            expectOversizedUnitRefusals(snap);
             expect(snap.diagnostics.filter((d) => d.code === 'TABLE_INTRAROW_UNSUPPORTED')).toHaveLength(1);
             expect(snap.diagnostics.filter((d) => d.code === 'LAYOUT_ITERATION_LIMIT')).toHaveLength(0);
 

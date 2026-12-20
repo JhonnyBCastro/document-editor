@@ -1,3 +1,4 @@
+import { expectOversizedUnitRefusals, mockOversizedRowBlocks } from './row-refusal-geometry';
 import { describe, expect, it, afterEach, vi } from 'vitest';
 import { Editor, Extension, Node } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
@@ -447,6 +448,8 @@ describe('Evolução Canônica Multilinha M×N (ED-CANONICAL-TABLE-MULTILINE-MIS
             }
         });
 
+        mockOversizedRowBlocks(editor, r1Start, { top: 160, bottom: 2480, left: 408 }, pos => getAppliedDisplacement(pos, true));
+
         vi.spyOn(editor.view, 'coordsAtPos').mockImplementation((pos: number) => {
             if (pos === 0) return { top: 0, bottom: 0, left: 0, right: 0 };
             const disp = getAppliedDisplacement(pos, true);
@@ -461,6 +464,7 @@ describe('Evolução Canônica Multilinha M×N (ED-CANONICAL-TABLE-MULTILINE-MIS
         });
 
         const snap = await whenLayoutStable(editor);
+        expectOversizedUnitRefusals(snap);
         const autoBreaks = snap.breaks.filter(b => b.origin === 'automatic');
         const manualBreaks = snap.breaks.filter(b => b.origin === 'manual');
         expect(snap.diagnostics.some(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED')).toBe(true);

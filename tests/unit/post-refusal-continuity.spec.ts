@@ -1,3 +1,4 @@
+import { expectOversizedUnitRefusals, mockOversizedRowBlocks } from './row-refusal-geometry';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { Editor, Extension, Node } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
@@ -180,6 +181,8 @@ describe('Post-Refusal Continuity — Projection & Terminal/Pre-Manual Guards (A
             }
         }
 
+        mockOversizedRowBlocks(editor, r1Start, { top: 140, bottom: 2820 }, getAppliedDisplacement);
+
         vi.spyOn(editor.view, 'coordsAtPos').mockImplementation((pos: number) => {
             if (pos === 0) return { top: 0, bottom: 0, left: 0, right: 0 };
             const disp = getAppliedDisplacement(pos, true);
@@ -193,6 +196,7 @@ describe('Post-Refusal Continuity — Projection & Terminal/Pre-Manual Guards (A
         });
 
         const snap = await whenLayoutStable(editor);
+        expectOversizedUnitRefusals(snap);
         expect(snap.diagnostics.some(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED')).toBe(true);
         expect(snap.diagnostics.some(d => d.code === 'STALE_BREAK')).toBe(false);
         expect(snap.breaks.some(b => b.pos === p2Pos + 1)).toBe(false);
@@ -238,6 +242,8 @@ describe('Post-Refusal Continuity — Projection & Terminal/Pre-Manual Guards (A
             }
         }
 
+        mockOversizedRowBlocks(editor, r1Start, { top: 140, bottom: 2820 }, getAppliedDisplacement);
+
         vi.spyOn(editor.view, 'coordsAtPos').mockImplementation((pos: number) => {
             if (pos === 0) return { top: 0, bottom: 0, left: 0, right: 0 };
             const disp = getAppliedDisplacement(pos, true);
@@ -253,6 +259,7 @@ describe('Post-Refusal Continuity — Projection & Terminal/Pre-Manual Guards (A
         });
 
         const snap = await whenLayoutStable(editor);
+        expectOversizedUnitRefusals(snap);
         expect(snap.diagnostics.some(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED')).toBe(true);
         expect(snap.diagnostics.some(d => d.code === 'STALE_BREAK')).toBe(false);
         expect(snap.breaks.some(b => b.pos === p2Pos + 1)).toBe(false);
@@ -341,6 +348,8 @@ describe('Post-Refusal Continuity — Projection & Terminal/Pre-Manual Guards (A
         const tableEnd = tbl.nodeSize;
         const r1Start = 1 + tbl.child(0).nodeSize;
 
+        mockOversizedRowBlocks(editor, r1Start, { top: 140, bottom: 2820 }, getAppliedDisplacement);
+
         vi.spyOn(editor.view, 'coordsAtPos').mockImplementation((pos: number) => {
             if (pos === 0) return { top: 0, bottom: 0, left: 0, right: 0 };
             const disp = getAppliedDisplacement(pos, true);
@@ -350,6 +359,7 @@ describe('Post-Refusal Continuity — Projection & Terminal/Pre-Manual Guards (A
         });
 
         const snap = await whenLayoutStable(editor);
+        expectOversizedUnitRefusals(snap);
         expect(snap.diagnostics.some(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED')).toBe(true);
         expect(snap.breaks).toHaveLength(0);
         expect(snap.pages).toHaveLength(1);
@@ -421,6 +431,9 @@ describe('Post-Refusal Continuity — Projection & Terminal/Pre-Manual Guards (A
                 }
             }
 
+            mockOversizedRowBlocks(editor, t1R1Start, { top: 140, bottom: 3400 }, getAppliedDisplacement);
+            mockOversizedRowBlocks(editor, t2R1Start, { top: 3630, bottom: 7460 }, getAppliedDisplacement);
+
             vi.spyOn(editor.view, 'coordsAtPos').mockImplementation((pos: number) => {
                 if (pos === 0) return { top: 0, bottom: 0, left: 0, right: 0 };
                 const disp = getAppliedDisplacement(pos, false);
@@ -444,6 +457,7 @@ describe('Post-Refusal Continuity — Projection & Terminal/Pre-Manual Guards (A
             });
 
             const snap = await whenLayoutStable(editor);
+            expectOversizedUnitRefusals(snap, 2);
             expect(snap.diagnostics.filter(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED')).toHaveLength(2);
             expect(snap.diagnostics.filter(d => d.code === 'STALE_BREAK')).toHaveLength(0);
             const manualBreak = snap.breaks.find(b => b.origin === 'manual' && b.renderer === 'manual-spacer');
