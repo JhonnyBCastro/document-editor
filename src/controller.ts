@@ -141,12 +141,17 @@ function hasTabularAncestor(doc: any, tablePos: number): boolean {
     return false;
 }
 
-function isFlatParagraphCell(cellNode: any, admittedMarks?: ReadonlySet<string>): boolean {
+function isFlatParagraphCell(
+    cellNode: any,
+    admittedMarks?: ReadonlySet<string>,
+    options?: { allowHardBreak?: boolean }
+): boolean {
     if (!cellNode || cellNode.type.name !== 'tableCell') return false;
     const colspan = cellNode.attrs?.colspan ?? 1;
     const rowspan = cellNode.attrs?.rowspan ?? 1;
     if (colspan !== 1 || rowspan !== 1 || cellNode.childCount < 1) return false;
 
+    const allowHardBreak = Boolean(options?.allowHardBreak);
     for (let i = 0; i < cellNode.childCount; i++) {
         const child = cellNode.child(i);
         if (child.type.name !== 'paragraph' || !child.isTextblock) {
@@ -154,7 +159,10 @@ function isFlatParagraphCell(cellNode: any, admittedMarks?: ReadonlySet<string>)
         }
         for (let j = 0; j < child.childCount; j++) {
             const inlineNode = child.child(j);
-            if (!inlineNode.isText) {
+            const isAdmittedInline =
+                inlineNode.isText ||
+                (allowHardBreak && inlineNode.type.name === 'hardBreak');
+            if (!isAdmittedInline) {
                 return false;
             }
             if (admittedMarks && inlineNode.marks && inlineNode.marks.length > 0) {
@@ -2253,7 +2261,7 @@ export class PaginationController {
             return false;
         }
         for (let c = 0; c < rowNode.childCount; c++) {
-            if (!isFlatParagraphCell(rowNode.child(c), admittedMarks)) {
+            if (!isFlatParagraphCell(rowNode.child(c), admittedMarks, { allowHardBreak: true })) {
                 return false;
             }
         }
@@ -2651,32 +2659,66 @@ export class PaginationController {
 
     private findFirstPosOnVisualLine(
         paraDom: HTMLElement,
-        targetLine: { top: number; bottom: number }
+        targetLine: { top: number; bottom: number },
+        options?: { includeHardBreak?: boolean }
     ): number | null {
-        const walker = document.createTreeWalker(paraDom, NodeFilter.SHOW_TEXT, {
-            acceptNode(n) {
-                const parent = n.parentElement;
-                if (parent && parent.closest('.page-break-widget')) return NodeFilter.FILTER_REJECT;
-                return n.textContent && n.textContent.length > 0 ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+        const includeHardBreak = Boolean(options?.includeHardBreak);
+        const walker = document.createTreeWalker(
+            paraDom,
+            includeHardBreak ? (NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT) : NodeFilter.SHOW_TEXT,
+            {
+                acceptNode(n) {
+                    if (n.nodeType === Node.ELEMENT_NODE) {
+                        const el = n as Element;
+                        if (el.closest?.('.page-break-widget')) return NodeFilter.FILTER_REJECT;
+                        return includeHardBreak &&
+                            el.tagName.toUpperCase() === 'BR' &&
+                            !el.classList?.contains('ProseMirror-trailingBreak')
+                            ? NodeFilter.FILTER_ACCEPT
+                            : NodeFilter.FILTER_SKIP;
+                    }
+                    const parent = n.parentElement;
+                    if (parent && parent.closest?.('.page-break-widget')) return NodeFilter.FILTER_REJECT;
+                    return n.textContent && n.textContent.length > 0 ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+                }
             }
-        });
-        let tn = walker.nextNode() as Text | null;
+        );
+        let cur = walker.nextNode();
         const chRange = document.createRange();
-        while (tn) {
-            for (let ci = 0; ci < tn.length; ci++) {
-                chRange.setStart(tn, ci);
-                chRange.setEnd(tn, ci + 1);
-                const rcs = chRange.getClientRects();
+        while (cur) {
+            if (cur.nodeType === Node.TEXT_NODE) {
+                const tn = cur as Text;
+                for (let ci = 0; ci < tn.length; ci++) {
+                    chRange.setStart(tn, ci);
+                    chRange.setEnd(tn, ci + 1);
+                    const rcs = chRange.getClientRects();
+                    for (let ri = 0; ri < rcs.length; ri++) {
+                        const rc = rcs[ri];
+                        if (rc.height <= 0) continue;
+                        const mid = (rc.top + rc.bottom) / 2;
+                        if (mid >= targetLine.top - 0.5 && mid <= targetLine.bottom + 0.5) {
+                            return this.view.posAtDOM(tn, ci);
+                        }
+                    }
+                }
+            } else if (includeHardBreak && cur.nodeType === Node.ELEMENT_NODE) {
+                const brEl = cur as Element;
+                chRange.selectNode(brEl);
+                let rcs: ArrayLike<DOMRect> = chRange.getClientRects();
+                if (rcs.length === 0 && typeof brEl.getBoundingClientRect === 'function') {
+                    const brRect = brEl.getBoundingClientRect();
+                    if (brRect.height > 0) rcs = [brRect];
+                }
                 for (let ri = 0; ri < rcs.length; ri++) {
                     const rc = rcs[ri];
                     if (rc.height <= 0) continue;
                     const mid = (rc.top + rc.bottom) / 2;
                     if (mid >= targetLine.top - 0.5 && mid <= targetLine.bottom + 0.5) {
-                        return this.view.posAtDOM(tn, ci);
+                        return this.view.posAtDOM(brEl, 0);
                     }
                 }
             }
-            tn = walker.nextNode() as Text | null;
+            cur = walker.nextNode();
         }
         return null;
     }
@@ -3302,7 +3344,7 @@ export class PaginationController {
                             const rawOverflowTop = overflowLine.top - vAlignComp;
                             const splitPos = lastFittingIdx === -1
                                 ? childPos
-                                : this.findFirstPosOnVisualLine(paraDom, overflowLine);
+                                : this.findFirstPosOnVisualLine(paraDom, overflowLine, { includeHardBreak: !isMultiRow });
                             const pendingAdd = getPendingIntraDisp(splitPos ?? childPos, rawOverflowTop);
                             const overflowSub = getFutureDispForTop(rawOverflowTop);
                             const overflowTopScreen = rawOverflowTop + pendingAdd - overflowSub;
