@@ -129,7 +129,7 @@ function mockElementBox(el: HTMLElement | null, box: { top: number; bottom: numb
 }
 
 describe('ED-1XN-EMPTY-VISUAL-UNIT — Tabela 1×N com dois nós hardBreak consecutivos', () => {
-    it('1. Preserva chamadores compartilhados de elegibilidade: admite hardBreak em 1×N (integral e coordenado) e preserva recusa em 1×1 e M×N', () => {
+    it('1. Preserva chamadores compartilhados de elegibilidade: admite hardBreak em 1×N (integral e coordenado) e M×N e preserva recusa em 1×1', () => {
         const doc1x2DoubleHb = {
             type: 'doc',
             content: [{
@@ -226,7 +226,7 @@ describe('ED-1XN-EMPTY-VISUAL-UNIT — Tabela 1×N com dois nós hardBreak conse
         });
         expect(controller.isEligibleFlatSingleCellTable(tableCandidate(editor, 0))).toBe(false);
 
-        // Chamador 4 (M×N) permanece inalterado (recusa hardBreak)
+        // Chamador 4 (M×N) agora admite hardBreak preservando a abrangência global da guarda
         editor.commands.setContent({
             type: 'doc',
             content: [{
@@ -249,7 +249,7 @@ describe('ED-1XN-EMPTY-VISUAL-UNIT — Tabela 1×N com dois nós hardBreak conse
                 ],
             }],
         });
-        expect(controller.isEligibleFlatMultiRowMultiCellTable(tableCandidate(editor, 0), ADMITTED_MARKS)).toBe(false);
+        expect(controller.isEligibleFlatMultiRowMultiCellTable(tableCandidate(editor, 0), ADMITTED_MARKS)).toBe(true);
     });
 
     it('2. Reconhecimento local: findFirstPosOnVisualLine localiza a posição entre os dois <br> somente com includeHardBreak=true e ignora ProseMirror-trailingBreak', () => {

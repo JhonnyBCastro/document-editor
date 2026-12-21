@@ -52,7 +52,7 @@ async function settleAndAudit3x2(page, label, doc) {
     const insideBox = (a, b, tol) => a.top >= b.top - tol && a.bottom <= b.bottom + tol && a.left >= b.left - tol && a.right <= b.right + tol;
     const overlapsVertically = (a, b) => a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
 
-    let outOfBoundsLines = 0, textToFrameMismatches = 0, spacerOverlaps = 0, invalidFrames = 0, postTableOutOfBounds = 0;
+    let outOfBoundsLines = 0, textToFrameMismatches = 0, spacerOverlaps = 0, invalidFrames = 0, frameOutOfBounds = 0, postTableOutOfBounds = 0;
     const postTable = [];
     const pm = document.querySelector('.ProseMirror');
     const firstTable = pm?.querySelector('table');
@@ -82,7 +82,20 @@ async function settleAndAudit3x2(page, label, doc) {
       }
     }
 
-    const trs = Array.from(document.querySelectorAll('.ProseMirror table > tbody > tr, .ProseMirror table > tr'));
+    const allTrs = Array.from(document.querySelectorAll('.ProseMirror table > tbody > tr, .ProseMirror table > tr'));
+    const tableRowSpacers = allTrs
+      .filter(tr => tr.classList.contains('page-break-row') || tr.hasAttribute('data-page-break-row'))
+      .map(tr => {
+        const r = tr.getBoundingClientRect();
+        return {
+          height: Number(r.height.toFixed(2)),
+          top: Number(r.top.toFixed(2)),
+          bottom: Number(r.bottom.toFixed(2)),
+          breakPos: tr.getAttribute('data-break-pos'),
+          displacement: tr.getAttribute('data-displacement'),
+        };
+      });
+    const trs = allTrs;
     const perRow = trs.map((tr, ri) => {
       const tds = Array.from(tr.children).filter(el => el.tagName === 'TD' || el.tagName === 'TH');
       let minTop = Infinity, maxBottom = -Infinity;
@@ -91,14 +104,21 @@ async function settleAndAudit3x2(page, label, doc) {
         const frames = Array.from(td.querySelectorAll('.document-cell-fragment-frame')).map(f => {
           const r = f.getBoundingClientRect();
           const es = evalSheets(r, BORDER_TOL);
+          const rect = { top: Number(r.top.toFixed(2)), bottom: Number(r.bottom.toFixed(2)), left: Number(r.left.toFixed(2)), right: Number(r.right.toFixed(2)) };
           if (r.width <= 0 || r.height <= 0 || es.sheetIdx < 0) invalidFrames++;
+          if (!es.singleSheet || es.sheetIdx < 0 || !insideBox(rect, sheets[es.sheetIdx].usable, BORDER_TOL)) {
+            frameOutOfBounds++;
+          }
           return {
             idx: Number(f.getAttribute('data-fragment-index')),
             sheetIdx: es.sheetIdx,
-            rect: { top: Number(r.top.toFixed(2)), bottom: Number(r.bottom.toFixed(2)), left: Number(r.left.toFixed(2)), right: Number(r.right.toFixed(2)) },
+            singleSheet: es.singleSheet,
+            rect,
           };
         });
         const spRects = Array.from(td.querySelectorAll('.page-break-widget')).map(sp => sp.getBoundingClientRect());
+        let cellMinTop = Infinity, cellMaxBottom = -Infinity;
+        const cellSheetSet = new Set();
         const w = document.createTreeWalker(td, NodeFilter.SHOW_TEXT, {
           acceptNode: n => (n.parentElement?.closest('.page-break-widget, .document-cell-fragment-overlay') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
         });
@@ -111,8 +131,11 @@ async function settleAndAudit3x2(page, label, doc) {
             if (lr.width <= 0.1 || lr.height <= 0.1) continue;
             minTop = Math.min(minTop, lr.top);
             maxBottom = Math.max(maxBottom, lr.bottom);
+            cellMinTop = Math.min(cellMinTop, lr.top);
+            cellMaxBottom = Math.max(cellMaxBottom, lr.bottom);
             const es = evalSheets(lr, TOL);
             if (!es.singleSheet) outOfBoundsLines++;
+            if (es.sheetIdx >= 0) cellSheetSet.add(es.sheetIdx);
             if (frames.length > 0) {
               if (frames.filter(fr => insideBox(lr, fr.rect, BORDER_TOL) && fr.sheetIdx === es.sheetIdx).length !== 1) textToFrameMismatches++;
             } else if (!insideBox(lr, tdRect, BORDER_TOL)) {
@@ -124,6 +147,9 @@ async function settleAndAudit3x2(page, label, doc) {
         const overlay = td.querySelector('.document-cell-fragment-overlay');
         return {
           ci,
+          minLineTop: Number.isFinite(cellMinTop) ? Number(cellMinTop.toFixed(2)) : null,
+          maxLineBottom: Number.isFinite(cellMaxBottom) ? Number(cellMaxBottom.toFixed(2)) : null,
+          sheetIndices: Array.from(cellSheetSet),
           framesCount: frames.length,
           overlayAttr: overlay ? Number(overlay.getAttribute('data-cell-fragments')) : 0,
           frames,
@@ -146,6 +172,7 @@ async function settleAndAudit3x2(page, label, doc) {
         framesPerCell: cells.map(c => c.framesCount),
         overlayAttrs: cells.map(c => c.overlayAttr),
         spacersPerCell: cells.map(c => c.spacersCount),
+        cellRanges: cells.map(c => ({ minTop: c.minLineTop, maxBottom: c.maxLineBottom, sheets: c.sheetIndices })),
       };
     });
 
@@ -195,8 +222,8 @@ async function settleAndAudit3x2(page, label, doc) {
 
     return {
       label, docEqual, pages: snap.pages.length, breaks: snap.breaks, diagnostics: snap.diagnostics,
-      rowEval, perRow, rowOverlapCount, outOfBoundsLines, textToFrameMismatches, spacerOverlaps, invalidFrames,
-      postTableOutOfBounds, brs, suffixFirstLine, postTable,
+      sheets, rowEval, perRow, tableRowSpacers, rowOverlapCount, outOfBoundsLines, textToFrameMismatches,
+      spacerOverlaps, invalidFrames, frameOutOfBounds, postTableOutOfBounds, brs, suffixFirstLine, postTable,
     };
   }, { label, d: doc });
 }
@@ -376,26 +403,89 @@ async function settleAndAudit3x2(page, label, doc) {
     assert(globalGuard.diagnostics.some(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED'));
     assert.strictEqual(globalGuard.perRow[1].framesPerCell[0], 0);
 
+    // Verifica diretamente contenção de molduras (não apenas invalidFrames) em todos os casos fragmentados
+    for (const audited of [textRef, singleHb, doubleHb, bothCells, priorAndManual]) {
+      assert.strictEqual(audited.frameOutOfBounds, 0, `${audited.label} frameOutOfBounds=${audited.frameOutOfBounds}`);
+      assert.strictEqual(audited.invalidFrames, 0, `${audited.label} invalidFrames=${audited.invalidFrames}`);
+    }
+
+    // 7. Uso normal — Linha intermediária curta com dois hardBreak excede o residual da Folha 0 e é transportada inteira à Folha 1 sem divisão interna
+    const shortRowNormal = await settleAndAudit3x2(page, 'SHORT_R1_DOUBLE_HB_NORMAL', build3x2(
+      [
+        { type: 'text', text: 'Linha inicial curta antes da quebra' },
+        { type: 'hardBreak' },
+        { type: 'hardBreak' },
+        { type: 'text', text: 'S-01 continuação curta em R1C0' },
+      ],
+      {
+        r0Count: 34,
+        r1C1Content: [{ type: 'paragraph', content: [{ type: 'text', text: 'R1C1 paralela curta conjunta' }] }],
+      }
+    ));
+    assert.strictEqual(shortRowNormal.docEqual, true);
+    assert.strictEqual(shortRowNormal.diagnostics.length, 0);
+    assert.strictEqual(shortRowNormal.pages, 2);
+    assert.strictEqual(shortRowNormal.breaks.length, 1);
+    assert.strictEqual(shortRowNormal.breaks[0].renderer, 'table-row-spacer');
+    assert(shortRowNormal.breaks[0].reasons.includes('natural_table_row'));
+    assert(!shortRowNormal.breaks[0].reasons.includes('table_cell_intrapar_split'));
+    assert(!shortRowNormal.breaks[0].reasons.includes('table_row_intrapar_split'));
+    assert.strictEqual(shortRowNormal.tableRowSpacers.length, 1);
+    assert.strictEqual(shortRowNormal.perRow[0].maxLineBottom <= shortRowNormal.sheets[0].usable.bottom + 0.5, true);
+    assert.deepStrictEqual(shortRowNormal.perRow[1].framesPerCell, [0, 0]);
+    assert.deepStrictEqual(shortRowNormal.perRow[1].spacersPerCell, [0, 0]);
+    assert.deepStrictEqual(shortRowNormal.perRow[1].cellRanges[0].sheets, [1]);
+    assert.deepStrictEqual(shortRowNormal.perRow[1].cellRanges[1].sheets, [1]);
+    assert.strictEqual(shortRowNormal.perRow[1].cellRanges[0].minTop >= shortRowNormal.sheets[1].usable.top - 0.5, true);
+    assert.strictEqual(shortRowNormal.perRow[1].cellRanges[1].minTop >= shortRowNormal.sheets[1].usable.top - 0.5, true);
+    assert.strictEqual(shortRowNormal.perRow[1].maxLineBottom <= shortRowNormal.sheets[1].usable.bottom + 0.5, true);
+    assert.strictEqual(shortRowNormal.brs[0].rect.sheetIdx, 1);
+    assert.strictEqual(shortRowNormal.brs[1].rect.sheetIdx, 1);
+    assert.strictEqual(shortRowNormal.brs[0].rect.singleSheet, true);
+    assert.strictEqual(shortRowNormal.brs[1].rect.singleSheet, true);
+    assert(shortRowNormal.suffixFirstLine.top > shortRowNormal.brs[0].rect.bottom);
+    assert.strictEqual(shortRowNormal.suffixFirstLine.sheetIdx, 1);
+    assert(shortRowNormal.perRow[2].minLineTop > shortRowNormal.perRow[1].maxLineBottom);
+    assert.strictEqual(shortRowNormal.perRow[2].maxLineBottom <= shortRowNormal.sheets[1].usable.bottom + 0.5, true);
+    assert.strictEqual(shortRowNormal.postTable[0].sheetIdx, 1);
+    assert.strictEqual(shortRowNormal.postTableOutOfBounds, 0);
+    assert.strictEqual(shortRowNormal.outOfBoundsLines, 0);
+    assert.strictEqual(shortRowNormal.frameOutOfBounds, 0);
+
     console.log('TABLE_MXN_EMPTY_VISUAL_UNIT_E2E_PASS', JSON.stringify({
       browserVersion: await browser.version(),
       lineHeightDelta,
-      textRef: { pages: textRef.pages, breakPos: textRef.breaks[0].pos, disp: textRef.breaks[0].effectiveDisplacement, r1Range: [textRef.perRow[1].minLineTop, textRef.perRow[1].maxLineBottom] },
-      singleHb: { pages: singleHb.pages, breakPos: singleHb.breaks[0].pos, suffixTop: singleHb.suffixFirstLine.top, r2Top: singleHb.perRow[2].minLineTop },
+      textRef: { pages: textRef.pages, breakPos: textRef.breaks[0].pos, disp: textRef.breaks[0].effectiveDisplacement, r1Range: [textRef.perRow[1].minLineTop, textRef.perRow[1].maxLineBottom], frameOutOfBounds: textRef.frameOutOfBounds },
+      singleHb: { pages: singleHb.pages, breakPos: singleHb.breaks[0].pos, suffixTop: singleHb.suffixFirstLine.top, r2Top: singleHb.perRow[2].minLineTop, frameOutOfBounds: singleHb.frameOutOfBounds },
       doubleHb: {
         pages: doubleHb.pages, breakPos: doubleHb.breaks[0].pos, disp: doubleHb.breaks[0].effectiveDisplacement,
         br1Rect: doubleHb.brs[0].rect, br2Pos: doubleHb.brs[1].pos, br2Rect: doubleHb.brs[1].rect,
         suffixTop: doubleHb.suffixFirstLine.top, r2Top: doubleHb.perRow[2].minLineTop, postTop: doubleHb.postTable[0].top,
-        alignDelta: doubleHb.perRow[1].alignDelta,
+        alignDelta: doubleHb.perRow[1].alignDelta, frameOutOfBounds: doubleHb.frameOutOfBounds,
       },
-      bothCells: { spacers: bothCells.perRow[1].spacersPerCell, frames: bothCells.perRow[1].framesPerCell, alignDelta: bothCells.perRow[1].alignDelta },
+      bothCells: { spacers: bothCells.perRow[1].spacersPerCell, frames: bothCells.perRow[1].framesPerCell, alignDelta: bothCells.perRow[1].alignDelta, frameOutOfBounds: bothCells.frameOutOfBounds },
       priorAndManual: {
         pages: priorAndManual.pages,
         breaks: priorAndManual.breaks.map(b => ({ pos: b.pos, reasons: b.reasons })),
         brs: priorAndManual.brs,
         r0Frames: priorAndManual.perRow[0].framesPerCell,
         r1Frames: priorAndManual.perRow[1].framesPerCell,
+        frameOutOfBounds: priorAndManual.frameOutOfBounds,
       },
       globalGuard: { diagCodes: globalGuard.diagnostics.map(d => d.code), r1Frames: globalGuard.perRow[1].framesPerCell },
+      shortRowNormal: {
+        pages: shortRowNormal.pages,
+        breaks: shortRowNormal.breaks,
+        tableRowSpacers: shortRowNormal.tableRowSpacers,
+        r0Range: [shortRowNormal.perRow[0].minLineTop, shortRowNormal.perRow[0].maxLineBottom],
+        r1Cells: shortRowNormal.perRow[1].cellRanges,
+        r1Frames: shortRowNormal.perRow[1].framesPerCell,
+        brs: shortRowNormal.brs,
+        suffixFirstLine: shortRowNormal.suffixFirstLine,
+        r2Range: [shortRowNormal.perRow[2].minLineTop, shortRowNormal.perRow[2].maxLineBottom],
+        postTable: shortRowNormal.postTable,
+        rowEvalConclusions: shortRowNormal.rowEval?.rowEvaluations?.length ?? 0,
+      },
     }));
   } finally {
     await browser?.close();

@@ -3,6 +3,12 @@ import { Editor, Extension, Mark, Node } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import { TableMap } from '@tiptap/pm/tables';
 import { PaginationExtension } from '../../src/extension';
+import {
+    evaluateTablePolicies,
+    findFirstTableCellPos,
+    findNextAdmissibleTableRowPos,
+    isAdmissibleTableRowBreakPos,
+} from '../../src/policies';
 import { PlanningContext } from '../../src/planning-context';
 import { TabularCoordinator, type TabularAdapter } from '../../src/tabular-coordinator';
 import type { BreakCandidate, LayoutConfig, LayoutDiagnostic } from '../../src/types';
@@ -379,5 +385,371 @@ describe('ED-MXN-EMPTY-VISUAL-UNIT — Linha intermediária 3×2 com dois hardBr
         expect(diagsOpen[0]?.code).toBe('ROW_EVALUATION_INCONCLUSIVE');
         expect(ctxOpen.breaks.length).toBe(0);
         expect(ctxOpen.openRowEvaluations.length).toBe(1);
+    });
+
+    it('4. Dirigida — Recuperação de candidato obsoleto (resolveStaleTableRecovery) reavalia R1 bloqueada por TABLE_INTRAROW_UNSUPPORTED até a avaliação coordenada real', () => {
+        const { editor, controller } = createHarness(make3x2Doc());
+        const tNode = editor.state.doc.firstChild!;
+        const r0Node = tNode.child(0);
+        const r1Node = tNode.child(1);
+        const r0Pos = 1;
+        const r0End = r0Pos + r0Node.nodeSize;
+        const r1Pos = r0End;
+        const r1End = r1Pos + r1Node.nodeSize;
+        const r1C0Pos = r1Pos + 1;
+        const r1P0Pos = r1C0Pos + 1;
+        const r1C1Pos = r1C0Pos + r1Node.child(0).nodeSize;
+        const r1P1Pos = r1C1Pos + 1;
+
+        const brPositions: number[] = [];
+        editor.state.doc.descendants((node, pos) => {
+            if (node.type.name === 'hardBreak') brPositions.push(pos);
+        });
+        expect(brPositions.length).toBe(2);
+        const [, br2Pos] = brPositions;
+
+        const r1Dom = editor.view.nodeDOM(r1Pos) as HTMLElement;
+        const c0Dom = editor.view.nodeDOM(r1C0Pos) as HTMLElement;
+        const p0Dom = editor.view.nodeDOM(r1P0Pos) as HTMLElement;
+        const c1Dom = editor.view.nodeDOM(r1C1Pos) as HTMLElement;
+        const p1Dom = editor.view.nodeDOM(r1P1Pos) as HTMLElement;
+        mockElementBox(r1Dom, { top: 1410, bottom: 2360 });
+        mockElementBox(c0Dom, { top: 1410, bottom: 2360 });
+        mockElementBox(p0Dom, { top: 1410, bottom: 2360 });
+        mockElementBox(c1Dom, { top: 1410, bottom: 2360 });
+        mockElementBox(p1Dom, { top: 1410, bottom: 1440 });
+
+        vi.spyOn(editor.view, 'coordsAtPos').mockImplementation((p: number) => {
+            if (p >= r1End - 2) return { top: 2340, bottom: 2360, left: 96, right: 720 } as any;
+            return { top: 1410, bottom: 1430, left: 96, right: 720 } as any;
+        });
+
+        const brEls = Array.from(p0Dom.querySelectorAll('br'));
+        expect(brEls.length).toBeGreaterThanOrEqual(2);
+        const origCreateRange = document.createRange.bind(document);
+        vi.spyOn(document, 'createRange').mockImplementation(() => {
+            const rng = origCreateRange();
+            let targetNode: Node | null = null;
+            let startText: string | null = null;
+            const origSelect = rng.selectNode.bind(rng);
+            const origSelectContents = rng.selectNodeContents.bind(rng);
+            const origSetStart = rng.setStart.bind(rng);
+            rng.selectNode = (n: Node) => { targetNode = n; origSelect(n); };
+            rng.selectNodeContents = (n: Node) => { targetNode = n; origSelectContents(n); };
+            rng.setStart = (n: Node, off: number) => {
+                targetNode = n;
+                startText = n.nodeType === Node.TEXT_NODE ? n.textContent : null;
+                origSetStart(n, off);
+            };
+            rng.getClientRects = (() => {
+                if (targetNode === brEls[0]) return [{ top: 2028, bottom: 2044, left: 200, right: 200, width: 0, height: 16 }] as any;
+                if (targetNode === brEls[1]) return [{ top: 2050, bottom: 2066, left: 100, right: 100, width: 0, height: 16 }] as any;
+                if (p1Dom.contains(targetNode)) return [{ top: 1410, bottom: 1430, left: 420, right: 500, width: 80, height: 20 }] as any;
+                if (p0Dom.contains(targetNode)) {
+                    const y = (startText && startText.includes('depois')) ? { top: 2074, bottom: 2090 } : { top: 2028, bottom: 2044 };
+                    return [{ top: y.top, bottom: y.bottom, left: 100, right: 260, width: 160, height: 16 }] as any;
+                }
+                return [] as any;
+            }) as any;
+            return rng;
+        });
+
+        const ctx = new PlanningContext({
+            installedStructural: [],
+            docSize: editor.state.doc.content.size,
+            startY: 96,
+            usableHeight: 864,
+            totalGapSize: 220,
+            initialTargetNeutralY: 960,
+        });
+        const r0BreakPos = r0Pos + 3;
+        expect(ctx.incorporateBreak({
+            decision: { status: 'accepted', pos: r0BreakPos, effectiveDisplacement: 0, reasons: ['table_cell_intrapar_split', 'table_row_intrapar_split'], renderer: 'linear-widget', origin: 'automatic' },
+            breakNeutralY: 960,
+            fingerprint: ctx.captureFingerprint(r0Pos),
+            scopePos: r0Pos,
+            intrarowBoundary: {
+                tablePos: 0, tableEnd: tNode.nodeSize, cellCount: 2, rowPos: r0Pos, rowEnd: r0End, rowIndex: 0,
+                record: { boundaryIdx: 0, anchorPos: r0BreakPos, targetNeutralY: 960, sheetBottomScreen: 960, spaceLeft: 0, disp: 220, perCellSplits: new Map([[0, { pos: r0BreakPos, overflowTopScreen: 965, disp: 220 }]]) },
+            },
+        }).applied).toBe(true);
+
+        const lastBreakPos = ctx.getLastBreakPos();
+        expect(lastBreakPos).toBe(r0BreakPos);
+
+        const seenReevalCandidates: BreakCandidate[] = [];
+        const seenPolicyDecisions: any[] = [];
+        const realAdapter: TabularAdapter = {
+            doc: editor.state.doc,
+            docSize: editor.state.doc.content.size,
+            admittedMarks: ADMITTED_MARKS,
+            isEligibleFlatSingleCellTable: (c) => controller.isEligibleFlatSingleCellTable(c),
+            isEligibleFlatSingleRowMultiCellTable: (c, marks) => controller.isEligibleFlatSingleRowMultiCellTable(c, marks),
+            isEligibleFlatMultiRowMultiCellTable: (c, marks) => controller.isEligibleFlatMultiRowMultiCellTable(c, marks),
+            resolveRowTargetFromCandidate: (c) => controller.resolveRowTargetFromCandidate(c),
+            resolveIntegralTableTransport: (c) => controller.resolveIntegralTableTransport(c, ctx.targetNeutralY, ctx.getLastBreakPos(), 864, () => 220),
+            resolveCoordinatedIntrarowBreak: (c, existingRowIntrapars, targetRow) =>
+                controller.resolveCoordinatedIntrarowBreak(
+                    c, ctx.targetNeutralY, ctx.getLastBreakPos(), 864, 220, existingRowIntrapars,
+                    targetRow ? ctx.intrarowTableMeta.get(0)?.rows?.get(targetRow.rowPos) : undefined,
+                    () => 220, targetRow
+                ),
+            resolveSingleCellIntraparBreak: () => ({ status: 'none' }),
+            findNextAdmissibleTableRowPos: (tPos, tNodeArg, minPos) => findNextAdmissibleTableRowPos(editor.state.doc, tPos, tNodeArg, minPos),
+            findFirstTableCellPos: (rPos, rNodeArg) => findFirstTableCellPos(editor.state.doc, rPos, rNodeArg),
+            isAdmissibleTableRowBreakPos: (p) => isAdmissibleTableRowBreakPos(editor.state.doc, p),
+            evaluateBaseTablePolicy: (c) => {
+                seenReevalCandidates.push(c);
+                const d = evaluateTablePolicies(c, editor.view, controller.layout);
+                seenPolicyDecisions.push(d);
+                return d;
+            },
+            validatePolicyDecision: (d) => {
+                if (!d || !Number.isFinite(d.pos) || d.pos < 0 || d.pos > editor.state.doc.content.size || !Array.isArray(d.reasons)) {
+                    throw new Error(`Invalid policy decision: ${JSON.stringify(d)}`);
+                }
+            },
+        };
+
+        const initialCandidate = tableCandidate(editor, r0BreakPos);
+        const staleDecision = {
+            status: 'accepted' as const,
+            pos: r0BreakPos,
+            effectiveDisplacement: 0,
+            reasons: ['table_cell_intrapar_split'],
+            renderer: 'linear-widget' as const,
+            origin: 'automatic' as const,
+        };
+        expect(staleDecision.pos).toBeLessThanOrEqual(lastBreakPos);
+
+        const nextManualPos = br2Pos + 20;
+        const diags: LayoutDiagnostic[] = [];
+        const coordinator = new TabularCoordinator();
+        const recoveryStep = coordinator.resolveStaleTableRecovery(
+            ctx, realAdapter, initialCandidate, staleDecision, lastBreakPos,
+            nextManualPos, false, ctx.targetNeutralY, diags, (p) => p, r0BreakPos
+        );
+
+        expect(seenReevalCandidates.length).toBe(1);
+        expect(seenReevalCandidates[0].exactPos).toBe(r1C0Pos);
+        expect(seenPolicyDecisions[0]?.status).toBe('blocked');
+        expect(seenPolicyDecisions[0]?.code).toBe('TABLE_INTRAROW_UNSUPPORTED');
+        expect(recoveryStep.kind).toBe('proceed_with_plan');
+        if (recoveryStep.kind === 'proceed_with_plan') {
+            expect(recoveryStep.plan.decision.pos).toBe(br2Pos);
+            expect(recoveryStep.plan.decision.pos).toBeGreaterThan(lastBreakPos);
+            expect(recoveryStep.plan.decision.pos).toBeLessThanOrEqual(nextManualPos);
+            expect(recoveryStep.plan.decision.reasons).toEqual(['table_cell_intrapar_split', 'table_row_intrapar_split']);
+
+            const inc = ctx.incorporateBreak({
+                decision: recoveryStep.plan.decision,
+                breakNeutralY: ctx.targetNeutralY,
+                fingerprint: recoveryStep.plan.fingerprint,
+                scopePos: recoveryStep.plan.scopePos,
+                intrarowBoundary: recoveryStep.plan.intrarowBoundary,
+            });
+            expect(inc.applied).toBe(true);
+        }
+        expect(ctx.breaks.map(b => b.pos)).toEqual([r0BreakPos, br2Pos]);
+        expect(ctx.rowEvaluations.size).toBe(1);
+        const r1Eval = ctx.rowEvaluations.get(r1Pos);
+        expect(r1Eval?.conclusion).toBe('boundary_accepted');
+        expect(r1Eval?.scopePos).toBe(r1Pos);
+        expect(r1Eval?.reason).toBe('boundary_idx_0');
+
+        // Teto manual aplicável: se nextManualPos antecede R1 quando R1 cabe na política tabular, preempção manual prevalece
+        mockElementBox(r1Dom, { top: 890, bottom: 980 });
+        vi.spyOn(editor.view, 'coordsAtPos').mockImplementation((p: number) => {
+            if (p >= r1End - 2) return { top: 960, bottom: 980, left: 96, right: 720 } as any;
+            return { top: 890, bottom: 910, left: 96, right: 720 } as any;
+        });
+        const ctxManualCeiling = new PlanningContext({
+            installedStructural: [],
+            docSize: editor.state.doc.content.size,
+            startY: 96,
+            usableHeight: 864,
+            totalGapSize: 220,
+            initialTargetNeutralY: 960,
+        });
+        const ceilingStep = coordinator.resolveStaleTableRecovery(
+            ctxManualCeiling, realAdapter, initialCandidate, staleDecision, lastBreakPos,
+            r1Pos - 1, false, 960, [], (p) => p, r0BreakPos
+        );
+        expect(ceilingStep.kind).toBe('manual_preemption');
+    });
+
+    it('5. Dirigida — Transporte de linha curta (row_transport) em M×N com hardBreak publica rowEntry e move células em conjunto sem divisão interna', () => {
+        const shortDoc = {
+            type: 'doc',
+            content: [
+                {
+                    type: 'table',
+                    content: [
+                        {
+                            type: 'tableRow',
+                            content: [
+                                { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'R0 inicial curta' }] }] },
+                                { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'R0 paralela' }] }] },
+                            ],
+                        },
+                        {
+                            type: 'tableRow',
+                            content: [
+                                {
+                                    type: 'tableCell',
+                                    content: [{
+                                        type: 'paragraph',
+                                        content: [
+                                            { type: 'text', text: 'Antes' },
+                                            { type: 'hardBreak' },
+                                            { type: 'hardBreak' },
+                                            { type: 'text', text: 'Depois' },
+                                        ],
+                                    }],
+                                },
+                                { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'R1C1 curta' }] }] },
+                            ],
+                        },
+                        {
+                            type: 'tableRow',
+                            content: [
+                                { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'R2C0' }] }] },
+                                { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'R2C1' }] }] },
+                            ],
+                        },
+                    ],
+                },
+                { type: 'paragraph', content: [{ type: 'text', text: 'Após tabela.' }] },
+            ],
+        };
+
+        const { editor, controller } = createHarness(shortDoc);
+        const tNode = editor.state.doc.firstChild!;
+        const r0Node = tNode.child(0);
+        const r1Node = tNode.child(1);
+        const r0Pos = 1;
+        const r1Pos = r0Pos + r0Node.nodeSize;
+        const r1End = r1Pos + r1Node.nodeSize;
+        const r1C0Pos = r1Pos + 1;
+        const r1P0Pos = r1C0Pos + 1;
+        const r1C1Pos = r1C0Pos + r1Node.child(0).nodeSize;
+        const r1P1Pos = r1C1Pos + 1;
+
+        const r1Dom = editor.view.nodeDOM(r1Pos) as HTMLElement;
+        const c0Dom = editor.view.nodeDOM(r1C0Pos) as HTMLElement;
+        const p0Dom = editor.view.nodeDOM(r1P0Pos) as HTMLElement;
+        const c1Dom = editor.view.nodeDOM(r1C1Pos) as HTMLElement;
+        const p1Dom = editor.view.nodeDOM(r1P1Pos) as HTMLElement;
+        // R1 começa em 890px e termina em 980px (altura 90px <= 864px, excede o residual 960px)
+        mockElementBox(r1Dom, { top: 890, bottom: 980 });
+        mockElementBox(c0Dom, { top: 890, bottom: 980 });
+        mockElementBox(p0Dom, { top: 890, bottom: 980 });
+        mockElementBox(c1Dom, { top: 890, bottom: 980 });
+        mockElementBox(p1Dom, { top: 890, bottom: 912 });
+
+        const brEls = Array.from(p0Dom.querySelectorAll('br'));
+        expect(brEls.length).toBeGreaterThanOrEqual(2);
+        const origCreateRange = document.createRange.bind(document);
+        vi.spyOn(document, 'createRange').mockImplementation(() => {
+            const rng = origCreateRange();
+            let targetNode: Node | null = null;
+            let startText: string | null = null;
+            const origSelect = rng.selectNode.bind(rng);
+            const origSelectContents = rng.selectNodeContents.bind(rng);
+            const origSetStart = rng.setStart.bind(rng);
+            rng.selectNode = (n: Node) => { targetNode = n; origSelect(n); };
+            rng.selectNodeContents = (n: Node) => { targetNode = n; origSelectContents(n); };
+            rng.setStart = (n: Node, off: number) => {
+                targetNode = n;
+                startText = n.nodeType === Node.TEXT_NODE ? n.textContent : null;
+                origSetStart(n, off);
+            };
+            rng.getClientRects = (() => {
+                if (targetNode === brEls[0]) return [{ top: 890, bottom: 906, left: 160, right: 160, width: 0, height: 16 }] as any;
+                if (targetNode === brEls[1]) return [{ top: 914, bottom: 930, left: 100, right: 100, width: 0, height: 16 }] as any;
+                if (p1Dom.contains(targetNode)) return [{ top: 890, bottom: 912, left: 420, right: 520, width: 100, height: 22 }] as any;
+                if (p0Dom.contains(targetNode)) {
+                    const y = (startText && startText.includes('Depois')) ? { top: 958, bottom: 974 } : { top: 890, bottom: 906 };
+                    return [{ top: y.top, bottom: y.bottom, left: 100, right: 180, width: 80, height: 16 }] as any;
+                }
+                return [] as any;
+            }) as any;
+            return rng;
+        });
+
+        const ctx = new PlanningContext({
+            installedStructural: [],
+            docSize: editor.state.doc.content.size,
+            startY: 96,
+            usableHeight: 864,
+            totalGapSize: 220,
+            initialTargetNeutralY: 960,
+        });
+        const realAdapter: TabularAdapter = {
+            doc: editor.state.doc,
+            docSize: editor.state.doc.content.size,
+            admittedMarks: ADMITTED_MARKS,
+            isEligibleFlatSingleCellTable: (c) => controller.isEligibleFlatSingleCellTable(c),
+            isEligibleFlatSingleRowMultiCellTable: (c, marks) => controller.isEligibleFlatSingleRowMultiCellTable(c, marks),
+            isEligibleFlatMultiRowMultiCellTable: (c, marks) => controller.isEligibleFlatMultiRowMultiCellTable(c, marks),
+            resolveRowTargetFromCandidate: (c) => controller.resolveRowTargetFromCandidate(c),
+            resolveIntegralTableTransport: () => ({ status: 'none' }),
+            resolveCoordinatedIntrarowBreak: (c, existingRowIntrapars, targetRow) =>
+                controller.resolveCoordinatedIntrarowBreak(
+                    c, ctx.targetNeutralY, ctx.getLastBreakPos(), 864, 220, existingRowIntrapars,
+                    targetRow ? ctx.intrarowTableMeta.get(0)?.rows?.get(targetRow.rowPos) : undefined,
+                    () => 0, targetRow
+                ),
+            resolveSingleCellIntraparBreak: () => ({ status: 'none' }),
+        };
+
+        const candR1 = tableCandidate(editor, r1P0Pos);
+        const coordinator = new TabularCoordinator();
+        const diags: LayoutDiagnostic[] = [];
+        const step = coordinator.resolveInitialTableDecision(
+            ctx,
+            realAdapter,
+            candR1,
+            { status: 'blocked', code: 'TABLE_INTRAROW_UNSUPPORTED', pos: r1P0Pos, effectiveDisplacement: 0, reasons: ['table_intrarow_unsupported'], renderer: 'table-row-spacer' },
+            diags,
+            false,
+            960,
+            (p) => p,
+            r1P0Pos
+        );
+
+        expect(diags.length).toBe(0);
+        expect(step.kind).toBe('proceed_with_plan');
+        if (step.kind === 'proceed_with_plan') {
+            expect(step.plan.decision.status).toBe('accepted');
+            expect(step.plan.decision.pos).toBe(r1Pos);
+            expect(step.plan.decision.renderer).toBe('table-row-spacer');
+            expect(step.plan.decision.reasons).toEqual(['natural_table_row']);
+            expect(step.plan.decision.colspan).toBe(2);
+            expect(step.plan.rowEntry).toEqual({ tablePos: 0, rowPos: r1Pos });
+            expect(step.plan.intrarowBoundary).toBeUndefined();
+
+            const inc = ctx.incorporateBreak({
+                decision: step.plan.decision,
+                breakNeutralY: 960,
+                fingerprint: step.plan.fingerprint,
+                scopePos: step.plan.scopePos,
+                rowEntry: step.plan.rowEntry,
+            });
+            expect(inc.applied).toBe(true);
+        }
+
+        const publishedRowEntry = ctx.rowEntries.get(r1Pos);
+        expect(publishedRowEntry).toBeDefined();
+        expect(publishedRowEntry?.tablePos).toBe(0);
+        expect(publishedRowEntry?.rowPos).toBe(r1Pos);
+        expect(publishedRowEntry?.transportBreakPos).toBe(r1Pos);
+        expect(publishedRowEntry?.targetBeforeEntry).toBe(960);
+        expect(publishedRowEntry?.targetAfterEntry).toBe(1824);
+        expect(ctx.breaks.some(b => b.reasons.includes('table_cell_intrapar_split') || b.reasons.includes('table_row_intrapar_split'))).toBe(false);
+        expect(ctx.rowEvaluations.size).toBe(1);
+        const transportEval = ctx.rowEvaluations.get(r1Pos);
+        expect(transportEval?.conclusion).toBe('row_transport');
+        expect(transportEval?.reason).toBe('natural_table_row');
     });
 });
