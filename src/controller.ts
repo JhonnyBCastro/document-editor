@@ -2290,7 +2290,7 @@ export class PaginationController {
                 return false;
             }
             for (let c = 0; c < rowNode.childCount; c++) {
-                if (!isFlatParagraphCell(rowNode.child(c), admittedMarks)) {
+                if (!isFlatParagraphCell(rowNode.child(c), admittedMarks, { allowHardBreak: true })) {
                     return false;
                 }
             }
@@ -3344,7 +3344,7 @@ export class PaginationController {
                             const rawOverflowTop = overflowLine.top - vAlignComp;
                             const splitPos = lastFittingIdx === -1
                                 ? childPos
-                                : this.findFirstPosOnVisualLine(paraDom, overflowLine, { includeHardBreak: !isMultiRow });
+                                : this.findFirstPosOnVisualLine(paraDom, overflowLine, { includeHardBreak: true });
                             const pendingAdd = getPendingIntraDisp(splitPos ?? childPos, rawOverflowTop);
                             const overflowSub = getFutureDispForTop(rawOverflowTop);
                             const overflowTopScreen = rawOverflowTop + pendingAdd - overflowSub;
