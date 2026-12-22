@@ -63,7 +63,7 @@
     "puppeteer": "^25.12.0",
     "puppeteer-core": "^23.6.0",
     "typescript": "^5.0.0",
-    "vite": "^6.4.5",
+    "vite": "^6.4.6",
     "vite-plugin-dts": "^5.1.2",
     "vitest": "^5.1.1"
   },
