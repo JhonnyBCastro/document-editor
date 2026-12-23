@@ -280,5 +280,85 @@ describe('ED-MX1-MULTILINE — Cooperação M×1 com percurso multilinha existen
         expect(ctx.breaks.map(b => b.pos)).toEqual([r0BreakPos]); // Somente R0 preservada; as 2 fronteiras de R1 foram revertidas
         expect(ctx.refusedUnitContinuities.some(r => r.unitPos === r1Pos && r.revertedInternalSplits === 2)).toBe(true);
     });
+
+    it('3. Mensagem de limit_exceeded em resolveCoordinatedIntrarowBreak preserva contrato sem referência a 1xN', () => {
+        const baseDoc = make3x1SimpleDoc();
+        baseDoc.content[0].content[1].content[0].content.push({
+            type: 'paragraph',
+            content: [{ type: 'text', text: 'R1 quarto parágrafo' }],
+        });
+        const { editor, controller } = createHarness(baseDoc);
+        const tNode = editor.state.doc.firstChild!;
+        const r0Node = tNode.child(0);
+        const r1Node = tNode.child(1);
+        const r1Pos = 1 + r0Node.nodeSize;
+        const r1End = r1Pos + r1Node.nodeSize;
+        const r1C0Pos = r1Pos + 1;
+        const r1P0Pos = r1C0Pos + 1;
+        const r1P1Pos = r1P0Pos + r1Node.firstChild!.child(0).nodeSize;
+        const r1P2Pos = r1P1Pos + r1Node.firstChild!.child(1).nodeSize;
+        const r1P3Pos = r1P2Pos + r1Node.firstChild!.child(2).nodeSize;
+
+        mockBox(editor.view.nodeDOM(r1Pos) as HTMLElement, 1400, 4200);
+        mockBox(editor.view.nodeDOM(r1C0Pos) as HTMLElement, 1400, 4200);
+        mockBox(editor.view.nodeDOM(r1P0Pos) as HTMLElement, 1400, 2040);
+        mockBox(editor.view.nodeDOM(r1P1Pos) as HTMLElement, 2060, 2940);
+        mockBox(editor.view.nodeDOM(r1P2Pos) as HTMLElement, 2960, 3480);
+        mockBox(editor.view.nodeDOM(r1P3Pos) as HTMLElement, 3500, 4200);
+        vi.spyOn(editor.view, 'coordsAtPos').mockImplementation((p: number) => {
+            if (p >= r1End - 2) return { top: 4180, bottom: 4200, left: 96, right: 720 } as any;
+            return { top: 1400, bottom: 1420, left: 96, right: 720 } as any;
+        });
+
+        const targetRow = {
+            rowPos: r1Pos,
+            rowEnd: r1End,
+            rowIndex: 1,
+            rowNode: r1Node,
+            cellCount: 1,
+            isFlatMultiRow: true,
+        };
+        const rowMeta = {
+            rowPos: r1Pos,
+            rowEnd: r1End,
+            boundaries: [
+                {
+                    boundaryIdx: 0,
+                    anchorPos: r1P1Pos,
+                    targetNeutralY: 2050,
+                    sheetBottomScreen: 2050,
+                    spaceLeft: 0,
+                    disp: 220,
+                    perCellSplits: new Map([[0, { pos: r1P1Pos, overflowTopScreen: 2060, disp: 220 }]]),
+                },
+                {
+                    boundaryIdx: 1,
+                    anchorPos: r1P2Pos,
+                    targetNeutralY: 2950,
+                    sheetBottomScreen: 2950,
+                    spaceLeft: 0,
+                    disp: 220,
+                    perCellSplits: new Map([[0, { pos: r1P2Pos, overflowTopScreen: 2960, disp: 220 }]]),
+                },
+            ],
+        };
+
+        const outcome = controller.resolveCoordinatedIntrarowBreak(
+            tableCandidate(editor, r1P3Pos + 2),
+            2688,
+            r1P2Pos,
+            864,
+            220,
+            2,
+            rowMeta,
+            () => 0,
+            targetRow
+        );
+        expect(outcome.status).toBe('limit_exceeded');
+        if (outcome.status === 'limit_exceeded') {
+            expect(outcome.message).toBe('Linha excedeu o limite de 2 fronteiras internas (até 3 áreas úteis).');
+            expect(outcome.message).not.toContain('1xN');
+        }
+    });
 });
 

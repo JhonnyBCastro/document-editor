@@ -3433,7 +3433,7 @@ export class PaginationController {
         if (existingRowIntrapars >= MAX_INTRAPAR_BREAKS_PER_CELL) {
             return {
                 status: 'limit_exceeded',
-                message: `Linha 1xN excedeu o limite de ${MAX_INTRAPAR_BREAKS_PER_CELL} fronteiras internas (até 3 áreas úteis).`,
+                message: `Linha excedeu o limite de ${MAX_INTRAPAR_BREAKS_PER_CELL} fronteiras internas (até 3 áreas úteis).`,
             };
         }
 
