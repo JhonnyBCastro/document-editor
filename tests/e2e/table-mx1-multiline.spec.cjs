@@ -10,6 +10,16 @@ const makeParas = (prefix, count) =>
     content: [{ type: 'text', text: `${prefix}-${String(i + 1).padStart(3, '0')} texto simples tabular M×1 contínuo para verificação física.` }],
   }));
 
+const makeLongSinglePara = (prefix, segCount) => ([{
+  type: 'paragraph',
+  content: [{
+    type: 'text',
+    text: Array.from({ length: segCount }, (_, i) =>
+      `${prefix}-${String(i + 1).padStart(3, '0')} segmento contínuo sem quebra manual para verificação intraparágrafo M×1.`
+    ).join(' '),
+  }],
+}]);
+
 const build3x1 = (r0Paras, r1Paras, r2Paras = 3) => ({
   type: 'doc',
   content: [
@@ -103,12 +113,68 @@ async function audit3x1(page, label, doc) {
     }
 
     const trs = Array.from(document.querySelectorAll('.ProseMirror table > tbody > tr, .ProseMirror table > tr'));
+    const pmDoc = s.instance.editor.state.doc;
+    const tableDocNode = pmDoc.firstChild;
+    const r1RowNode = tableDocNode?.childCount > 1 ? tableDocNode.child(1) : null;
+    const r1CellNode = r1RowNode?.childCount > 0 ? r1RowNode.child(0) : null;
+    const r1ParaNode = r1CellNode?.firstChild ?? null;
+    let r1CellStart = null;
+    if (tableDocNode && r1RowNode && r1CellNode) {
+      r1CellStart = 1 + tableDocNode.child(0).nodeSize + 1 + 1;
+    }
+    const r1DocInspection = r1CellNode ? {
+      cellChildCount: r1CellNode.childCount,
+      firstChildType: r1ParaNode?.type?.name ?? null,
+      paraTextLength: r1ParaNode?.textContent?.length ?? 0,
+      paraContentSize: r1ParaNode?.content?.size ?? 0,
+      hasHardBreak: (() => {
+        let found = false;
+        r1CellNode.descendants(n => { if (n.type.name === 'hardBreak') found = true; });
+        return found;
+      })(),
+      breaksResolved: snap.breaks.map(b => {
+        const res = pmDoc.resolve(b.pos);
+        const insideR1SinglePara = Boolean(
+          r1CellNode.childCount === 1 &&
+          r1ParaNode &&
+          res.parent === r1ParaNode &&
+          res.parentOffset > 0 &&
+          res.parentOffset < r1ParaNode.content.size
+        );
+        const textBefore = res.parent.textBetween(0, res.parentOffset);
+        const textAfter = res.parent.textBetween(res.parentOffset, res.parent.content.size);
+        return {
+          pos: b.pos,
+          parentType: res.parent.type.name,
+          parentOffset: res.parentOffset,
+          parentContentSize: res.parent.content.size,
+          insideR1SinglePara,
+          textBeforeLen: textBefore.length,
+          textAfterLen: textAfter.length,
+          textBeforeTail: textBefore.slice(-28),
+          textAfterHead: textAfter.slice(0, 28),
+          r1CellStart,
+        };
+      }),
+    } : null;
+
     const perRow = trs.map((tr, ri) => {
       const tds = Array.from(tr.children).filter(el => el.tagName === 'TD' || el.tagName === 'TH');
       let minTop = Infinity, maxBottom = -Infinity;
       const sheetSet = new Set();
       const cells = tds.map((td, ci) => {
         const tdRect = td.getBoundingClientRect();
+        const spacers = Array.from(td.querySelectorAll('.page-break-widget')).map(sp => {
+          const r = sp.getBoundingClientRect();
+          return {
+            heightStyle: sp.style.height || null,
+            breakPosAttr: sp.getAttribute('data-break-pos') ?? null,
+            top: Number(r.top.toFixed(2)),
+            bottom: Number(r.bottom.toFixed(2)),
+            heightRect: Number(r.height.toFixed(2)),
+            insideParagraph: Boolean(sp.closest('p')),
+          };
+        });
         const frames = Array.from(td.querySelectorAll('.document-cell-fragment-frame')).map(f => {
           const r = f.getBoundingClientRect();
           const es = evalSheets(r, BORDER_TOL);
@@ -139,7 +205,7 @@ async function audit3x1(page, label, doc) {
             }
           }
         }
-        return { ci, framesCount: frames.length, frames };
+        return { ci, framesCount: frames.length, frames, spacersCount: spacers.length, spacers };
       });
       return {
         ri,
@@ -147,6 +213,9 @@ async function audit3x1(page, label, doc) {
         maxLineBottom: Number.isFinite(maxBottom) ? Number(maxBottom.toFixed(2)) : null,
         sheets: Array.from(sheetSet).sort((a, b) => a - b),
         framesCount: cells[0].framesCount,
+        frames: cells[0].frames,
+        spacersCount: cells[0].spacersCount,
+        spacers: cells[0].spacers,
       };
     });
 
@@ -158,8 +227,8 @@ async function audit3x1(page, label, doc) {
     }
 
     return {
-      label, docEqual, pages: snap.pages.length, breaks: snap.breaks, diagnostics: snap.diagnostics,
-      rowEval, perRow, rowOverlapCount, outOfBoundsLines, textToFrameMismatches, frameOutOfBounds, postTableOutOfBounds, postTable,
+      label, docEqual, pages: snap.pages.length, sheets, breaks: snap.breaks, diagnostics: snap.diagnostics,
+      rowEval, r1DocInspection, perRow, rowOverlapCount, outOfBoundsLines, textToFrameMismatches, frameOutOfBounds, postTableOutOfBounds, postTable,
     };
   }, { label, d: doc });
 }
@@ -224,7 +293,10 @@ async function audit3x1(page, label, doc) {
     // 4. Contraste complementar: insuficiência localizada em R1 (130 parágrafos > 2 fronteiras) reverte R1 mantendo R0 e continuidade
     const insuff = await audit3x1(page, 'MX1_INSUFF_LOCAL_LIMIT_R1_130', build3x1(makeParas('R0C0', 44), makeParas('R1C0', 130)));
     assert.strictEqual(insuff.docEqual, true);
-    assert(insuff.diagnostics.some(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED'));
+    const limitDiag = insuff.diagnostics.find(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED');
+    assert(limitDiag, 'Esperado diagnóstico TABLE_INTRAROW_UNSUPPORTED no limite de fronteiras');
+    assert(!limitDiag.message.includes('1xN'), `Mensagem diagnóstica não deve referenciar 1xN: ${limitDiag.message}`);
+    assert(limitDiag.message.includes('Linha excedeu o limite de 2 fronteiras internas'), `Mensagem inesperada: ${limitDiag.message}`);
     assert.strictEqual(insuff.perRow[0].framesCount, 2);
     assert.strictEqual(insuff.perRow[1].framesCount, 0);
     assert.strictEqual(insuff.rowEval.refusedUnitContinuities[0].revertedInternalSplits, 2);
@@ -240,13 +312,55 @@ async function audit3x1(page, label, doc) {
     assert(hbExcl.diagnostics.some(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED'));
     assert.strictEqual(hbExcl.perRow[1].framesCount, 0);
 
+    // 6. P-02 Controle funcional estritamente intraparágrafo em R1 (1 único nó paragraph longo, sem hardBreak)
+    const singleLongPara = await audit3x1(page, 'MX1_SINGLE_LONG_PARA_INTRAPAR', build3x1(makeParas('R0C0', 14), makeLongSinglePara('R1LP', 48)));
+    assert.strictEqual(singleLongPara.docEqual, true);
+    assert.strictEqual(singleLongPara.diagnostics.length, 0);
+    assert.strictEqual(singleLongPara.r1DocInspection.cellChildCount, 1);
+    assert.strictEqual(singleLongPara.r1DocInspection.firstChildType, 'paragraph');
+    assert.strictEqual(singleLongPara.r1DocInspection.hasHardBreak, false);
+    assert.strictEqual(singleLongPara.breaks.length, 1);
+    const br0 = singleLongPara.breaks[0];
+    const br0Res = singleLongPara.r1DocInspection.breaksResolved[0];
+    const rowEval0 = singleLongPara.rowEval.rowEvaluations[0];
+    assert.strictEqual(br0Res.insideR1SinglePara, true, `Quebra não ficou estritamente no interior do único parágrafo de R1: ${JSON.stringify(br0Res)}`);
+    assert(br0Res.textBeforeLen > 0 && br0Res.textAfterLen > 0, 'Esperado texto não vazio antes e depois da fronteira intraparágrafo');
+    assert.strictEqual(rowEval0.outcome.status, 'accepted');
+    assert.strictEqual(rowEval0.outcome.decision.pos, br0.pos);
+    assert.strictEqual(rowEval0.outcome.boundaryRecord.anchorPos, br0.pos);
+    assert.strictEqual(singleLongPara.perRow[0].framesCount, 0);
+    assert.strictEqual(singleLongPara.perRow[1].framesCount, singleLongPara.breaks.length + 1);
+    assert.strictEqual(singleLongPara.perRow[1].spacersCount, singleLongPara.breaks.length);
+    assert.strictEqual(singleLongPara.perRow[1].spacers[0].insideParagraph, true);
+    assert.strictEqual(singleLongPara.perRow[1].spacers[0].heightRect, br0.effectiveDisplacement);
+    assert.deepStrictEqual(singleLongPara.perRow[2].sheets, [1]);
+    assert.strictEqual(singleLongPara.outOfBoundsLines, 0);
+    assert.strictEqual(singleLongPara.frameOutOfBounds, 0);
+    assert.strictEqual(singleLongPara.textToFrameMismatches, 0);
+    assert.strictEqual(singleLongPara.postTableOutOfBounds, 0);
+    assert.strictEqual(singleLongPara.rowOverlapCount, 0);
+
     console.log('TABLE_MX1_MULTILINE_E2E_PASS', JSON.stringify({
       mainFit: { pages: mainFit.pages, breakPos: mainFit.breaks[0].pos, r1Frames: mainFit.perRow[1].framesCount, frameOutOfBounds: mainFit.frameOutOfBounds },
       shifted: { pages: shifted.pages, breaks: shifted.breaks.map(b => b.pos), r1Frames: shifted.perRow[1].framesCount, frameOutOfBounds: shifted.frameOutOfBounds },
       priorSplit: { pages: priorSplit.pages, breaks: priorSplit.breaks.map(b => b.pos), r0Frames: priorSplit.perRow[0].framesCount, r1Frames: priorSplit.perRow[1].framesCount },
-      insuff: { pages: insuff.pages, reverted: insuff.rowEval.refusedUnitContinuities[0].revertedInternalSplits, r0Frames: insuff.perRow[0].framesCount, r1Frames: insuff.perRow[1].framesCount, r2Sheets: insuff.perRow[2].sheets },
+      insuff: { pages: insuff.pages, reverted: insuff.rowEval.refusedUnitContinuities[0].revertedInternalSplits, r0Frames: insuff.perRow[0].framesCount, r1Frames: insuff.perRow[1].framesCount, r2Sheets: insuff.perRow[2].sheets, limitMsg: limitDiag.message },
       hbExcl: { diagCodes: hbExcl.diagnostics.map(d => d.code), r1Frames: hbExcl.perRow[1].framesCount },
-    }));
+      singleLongPara: {
+        pages: singleLongPara.pages,
+        sheets: singleLongPara.sheets,
+        breaks: singleLongPara.breaks,
+        r1DocInspection: singleLongPara.r1DocInspection,
+        rowEval: singleLongPara.rowEval,
+        perRow: singleLongPara.perRow,
+        postTable: singleLongPara.postTable,
+        outOfBoundsLines: singleLongPara.outOfBoundsLines,
+        frameOutOfBounds: singleLongPara.frameOutOfBounds,
+        textToFrameMismatches: singleLongPara.textToFrameMismatches,
+        postTableOutOfBounds: singleLongPara.postTableOutOfBounds,
+        rowOverlapCount: singleLongPara.rowOverlapCount,
+      },
+    }, null, 2));
   } finally {
     await browser?.close();
     await server?.close();
