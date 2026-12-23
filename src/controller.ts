@@ -2275,7 +2275,7 @@ export class PaginationController {
             !candidate.tableNode ||
             !candidate.map ||
             candidate.map.height < 2 ||
-            candidate.map.width < 2
+            candidate.map.width < 1
         ) {
             return false;
         }
@@ -2284,13 +2284,14 @@ export class PaginationController {
         }
         const tableNode = candidate.tableNode;
         if (tableNode.childCount !== candidate.map.height) return false;
+        const allowHardBreak = candidate.map.width >= 2;
         for (let r = 0; r < tableNode.childCount; r++) {
             const rowNode = tableNode.child(r);
-            if (!rowNode || rowNode.type.name !== 'tableRow' || rowNode.childCount !== candidate.map.width || rowNode.childCount < 2) {
+            if (!rowNode || rowNode.type.name !== 'tableRow' || rowNode.childCount !== candidate.map.width || rowNode.childCount < 1) {
                 return false;
             }
             for (let c = 0; c < rowNode.childCount; c++) {
-                if (!isFlatParagraphCell(rowNode.child(c), admittedMarks, { allowHardBreak: true })) {
+                if (!isFlatParagraphCell(rowNode.child(c), admittedMarks, { allowHardBreak })) {
                     return false;
                 }
             }
@@ -2943,15 +2944,16 @@ export class PaginationController {
         const rowIndex = targetRow?.rowIndex ?? 0;
         const rowPos = targetRow?.rowPos ?? (tablePos + 1);
         const rowNode = targetRow?.rowNode ?? tableNode.firstChild;
-        if (!rowNode || rowNode.type.name !== 'tableRow' || rowNode.childCount < 2) {
+        const isMultiRow = Boolean(candidate.map && candidate.map.height >= 2);
+        const minCells = isMultiRow ? 1 : 2;
+        if (!rowNode || rowNode.type.name !== 'tableRow' || rowNode.childCount < minCells) {
             return {
                 status: 'inconclusive',
                 reason: 'unavailable_row_target',
-                missingDetail: 'Nó tableRow alvo ausente ou sem múltiplas células para avaliação coordenada.',
+                missingDetail: 'Nó tableRow alvo ausente ou sem células suficientes para avaliação coordenada.',
             };
         }
 
-        const isMultiRow = Boolean(candidate.map && candidate.map.height >= 2);
         const priorBeforeRow = getCumulativeDisplacement(rowPos + 1);
         const sheetBottomScreen =
             existingRowIntrapars > 0 && prevMeta && prevMeta.boundaries.length >= existingRowIntrapars
@@ -3344,7 +3346,7 @@ export class PaginationController {
                             const rawOverflowTop = overflowLine.top - vAlignComp;
                             const splitPos = lastFittingIdx === -1
                                 ? childPos
-                                : this.findFirstPosOnVisualLine(paraDom, overflowLine, { includeHardBreak: true });
+                                : this.findFirstPosOnVisualLine(paraDom, overflowLine, { includeHardBreak: rowNode.childCount >= 2 });
                             const pendingAdd = getPendingIntraDisp(splitPos ?? childPos, rawOverflowTop);
                             const overflowSub = getFutureDispForTop(rawOverflowTop);
                             const overflowTopScreen = rawOverflowTop + pendingAdd - overflowSub;

@@ -827,12 +827,12 @@ export class TabularCoordinator {
             });
         }
 
-        // 3. Especialização coordenada por linha em tabela plana M×N (sem transporte integral M×N)
+        // 3. Especialização coordenada por linha em tabela plana M×N / M×1 (sem transporte integral)
         if (
             (initialDecision.code === 'ROWSPAN_GROUP_EXCEEDS_PAGE' || initialDecision.code === 'TABLE_INTRAROW_UNSUPPORTED') &&
             candidate.map &&
             candidate.map.height >= 2 &&
-            candidate.map.width >= 2 &&
+            candidate.map.width >= 1 &&
             adapter.isEligibleFlatMultiRowMultiCellTable?.(candidate, adapter.admittedMarks)
         ) {
             const multiEval = this.evaluateOrRevertFlatMultiRow(ctx, adapter, candidate);
@@ -956,7 +956,7 @@ export class TabularCoordinator {
             recoveredCandidate &&
             recoveredCandidate.map &&
             recoveredCandidate.map.height >= 2 &&
-            recoveredCandidate.map.width >= 2 &&
+            recoveredCandidate.map.width >= 1 &&
             adapter.isEligibleFlatMultiRowMultiCellTable?.(recoveredCandidate, adapter.admittedMarks)
         ) {
             const multiEval = this.evaluateOrRevertFlatMultiRow(ctx, adapter, recoveredCandidate);
