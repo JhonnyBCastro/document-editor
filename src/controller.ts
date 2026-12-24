@@ -2284,7 +2284,7 @@ export class PaginationController {
         }
         const tableNode = candidate.tableNode;
         if (tableNode.childCount !== candidate.map.height) return false;
-        const allowHardBreak = candidate.map.width >= 2;
+        const allowHardBreak = true;
         for (let r = 0; r < tableNode.childCount; r++) {
             const rowNode = tableNode.child(r);
             if (!rowNode || rowNode.type.name !== 'tableRow' || rowNode.childCount !== candidate.map.width || rowNode.childCount < 1) {
@@ -3346,7 +3346,7 @@ export class PaginationController {
                             const rawOverflowTop = overflowLine.top - vAlignComp;
                             const splitPos = lastFittingIdx === -1
                                 ? childPos
-                                : this.findFirstPosOnVisualLine(paraDom, overflowLine, { includeHardBreak: rowNode.childCount >= 2 });
+                                : this.findFirstPosOnVisualLine(paraDom, overflowLine, { includeHardBreak: true });
                             const pendingAdd = getPendingIntraDisp(splitPos ?? childPos, rawOverflowTop);
                             const overflowSub = getFutureDispForTop(rawOverflowTop);
                             const overflowTopScreen = rawOverflowTop + pendingAdd - overflowSub;
