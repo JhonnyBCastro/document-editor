@@ -121,13 +121,37 @@ function make3x1SimpleDoc(opts?: { withHardBreakInR1?: boolean; r2Bold?: boolean
 }
 
 describe('ED-MX1-MULTILINE — Cooperação M×1 com percurso multilinha existente', () => {
-    it('1. Admite tabela plana M×1 de parágrafos simples e preserva exclusão de hardBreak em M×1, marks não admitidas, spans e 1×1', () => {
+    it('1. Admite tabela plana M×1 de parágrafos simples inclusive com hardBreak e preserva guarda global, marks não admitidas, spans e 1×1', () => {
         const { editor, controller } = createHarness(make3x1SimpleDoc());
         expect(controller.isEligibleFlatMultiRowMultiCellTable(tableCandidate(editor), ADMITTED_MARKS)).toBe(true);
 
-        // hardBreak continua excluído em M×1 (sem ampliação fora do recorte)
+        // M×1 plano admite hardBreak na guarda multilinha coordenada
         editor.commands.setContent(make3x1SimpleDoc({ withHardBreakInR1: true }));
+        expect(controller.isEligibleFlatMultiRowMultiCellTable(tableCandidate(editor), ADMITTED_MARKS)).toBe(true);
+
+        // Abrangência global da guarda: tabela 3×1 com hardBreak em R1 continua recusada se outra linha tiver marca não admitida ou span
+        editor.commands.setContent(make3x1SimpleDoc({ withHardBreakInR1: true, r2Bold: true }));
         expect(controller.isEligibleFlatMultiRowMultiCellTable(tableCandidate(editor), ADMITTED_MARKS)).toBe(false);
+
+        editor.commands.setContent(make3x1SimpleDoc({ withHardBreakInR1: true, withSpan: true }));
+        expect(controller.isEligibleFlatMultiRowMultiCellTable(tableCandidate(editor), ADMITTED_MARKS)).toBe(false);
+
+        // 1×1 com hardBreak continua excluído tanto na rota M×1 quanto em 1×1
+        editor.commands.setContent({
+            type: 'doc',
+            content: [{
+                type: 'table',
+                content: [{
+                    type: 'tableRow',
+                    content: [{
+                        type: 'tableCell',
+                        content: [{ type: 'paragraph', content: [{ type: 'text', text: '1x1 A' }, { type: 'hardBreak' }, { type: 'text', text: '1x1 B' }] }],
+                    }],
+                }],
+            }],
+        });
+        expect(controller.isEligibleFlatMultiRowMultiCellTable(tableCandidate(editor), ADMITTED_MARKS)).toBe(false);
+        expect(controller.isEligibleFlatSingleCellTable(tableCandidate(editor))).toBe(false);
 
         // M×N continua admitindo hardBreak normalmente
         editor.commands.setContent({

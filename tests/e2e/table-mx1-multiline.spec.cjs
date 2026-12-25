@@ -20,6 +20,9 @@ const makeLongSinglePara = (prefix, segCount) => ([{
   }],
 }]);
 
+const makeSegs = (prefix, start, count, suffix) =>
+  Array.from({ length: count }, (_, i) => `${prefix}-${String(start + i).padStart(3, '0')} ${suffix}`).join(' ');
+
 const build3x1 = (r0Paras, r1Paras, r2Paras = 3) => ({
   type: 'doc',
   content: [
@@ -148,6 +151,8 @@ async function audit3x1(page, label, doc) {
           parentType: res.parent.type.name,
           parentOffset: res.parentOffset,
           parentContentSize: res.parent.content.size,
+          nodeBeforeType: res.nodeBefore?.type?.name ?? null,
+          nodeAfterType: res.nodeAfter?.type?.name ?? null,
           insideR1SinglePara,
           textBeforeLen: textBefore.length,
           textAfterLen: textAfter.length,
@@ -156,6 +161,29 @@ async function audit3x1(page, label, doc) {
           r1CellStart,
         };
       }),
+      brs: (() => {
+        const view = s.instance.editor.view;
+        const found = [];
+        pmDoc.descendants((node, pos) => {
+          if (node.type.name === 'hardBreak') {
+            const dom = view.nodeDOM(pos);
+            const rng = document.createRange();
+            if (dom) rng.selectNode(dom);
+            const rc = dom ? rng.getClientRects()[0] : null;
+            const es = rc ? evalSheets(rc, TOL) : null;
+            found.push({
+              pos,
+              rect: rc ? {
+                top: Number(rc.top.toFixed(2)),
+                bottom: Number(rc.bottom.toFixed(2)),
+                sheetIdx: es.sheetIdx,
+                singleSheet: es.singleSheet,
+              } : null,
+            });
+          }
+        });
+        return found;
+      })(),
     } : null;
 
     const perRow = trs.map((tr, ri) => {
@@ -304,13 +332,76 @@ async function audit3x1(page, label, doc) {
     assert.deepStrictEqual(insuff.perRow[2].sheets, [4]);
     assert.strictEqual(insuff.postTableOutOfBounds, 0);
 
-    // 5. hardBreak permanece excluído em M×1
-    const hbExcl = await audit3x1(page, 'MX1_HARDBREAK_EXCLUDED', build3x1(
+    // 5a. hardBreak consecutivo (unidade visual vazia) admitido em M×1 plano 3×1 com R0 pertinente
+    const hbMain = await audit3x1(page, 'MX1_HARDBREAK_EMPTY_UNIT_MAIN', build3x1(
       makeParas('R0C0', 14),
-      [{ type: 'paragraph', content: [{ type: 'text', text: 'Prefixo extenso '.repeat(120) }, { type: 'hardBreak' }, { type: 'hardBreak' }, { type: 'text', text: 'Sufixo extenso '.repeat(140) }] }]
+      [{
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: makeSegs('P', 1, 34, 'prefixo tabular longo M×1 até a unidade visual vazia.') },
+          { type: 'hardBreak' },
+          { type: 'hardBreak' },
+          { type: 'text', text: makeSegs('S', 1, 32, 'sufixo contínuo posterior aos dois hardBreak consecutivos.') },
+        ],
+      }]
     ));
-    assert(hbExcl.diagnostics.some(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED'));
-    assert.strictEqual(hbExcl.perRow[1].framesCount, 0);
+    assert.strictEqual(hbMain.docEqual, true);
+    assert.strictEqual(hbMain.diagnostics.length, 0);
+    assert.strictEqual(hbMain.pages, 2);
+    assert.strictEqual(hbMain.r1DocInspection.cellChildCount, 1);
+    assert.strictEqual(hbMain.r1DocInspection.firstChildType, 'paragraph');
+    assert.strictEqual(hbMain.r1DocInspection.hasHardBreak, true);
+    assert.strictEqual(hbMain.r1DocInspection.brs.length, 2);
+    assert.strictEqual(hbMain.breaks.length, 1);
+    const hbBr0 = hbMain.breaks[0];
+    const hbBr0Res = hbMain.r1DocInspection.breaksResolved[0];
+    const hbRowEval0 = hbMain.rowEval.rowEvaluations[0];
+    assert.strictEqual(hbBr0Res.parentType, 'paragraph');
+    assert.strictEqual(hbBr0Res.nodeBeforeType, 'hardBreak');
+    assert.strictEqual(hbBr0Res.nodeAfterType, 'hardBreak');
+    assert.strictEqual(hbBr0.pos, hbMain.r1DocInspection.brs[1].pos);
+    assert.deepStrictEqual(hbBr0.reasons, ['table_cell_intrapar_split', 'table_row_intrapar_split']);
+    assert.strictEqual(hbRowEval0.outcome.status, 'accepted');
+    assert.strictEqual(hbRowEval0.outcome.decision.pos, hbBr0.pos);
+    assert.strictEqual(hbRowEval0.outcome.boundaryRecord.anchorPos, hbBr0.pos);
+    assert.strictEqual(hbMain.r1DocInspection.brs[0].rect.sheetIdx, 0);
+    assert.strictEqual(hbMain.r1DocInspection.brs[0].rect.singleSheet, true);
+    assert.strictEqual(hbMain.r1DocInspection.brs[1].rect.sheetIdx, 1);
+    assert.strictEqual(hbMain.r1DocInspection.brs[1].rect.singleSheet, true);
+    assert.strictEqual(hbMain.perRow[0].framesCount, 0);
+    assert.strictEqual(hbMain.perRow[1].framesCount, 2);
+    assert.deepStrictEqual(hbMain.perRow[1].sheets, [0, 1]);
+    assert.strictEqual(hbMain.perRow[1].spacersCount, 1);
+    assert.strictEqual(hbMain.perRow[1].spacers[0].insideParagraph, true);
+    assert.strictEqual(hbMain.perRow[1].spacers[0].heightRect, hbBr0.effectiveDisplacement);
+    assert.deepStrictEqual(hbMain.perRow[2].sheets, [1]);
+    assert.strictEqual(hbMain.outOfBoundsLines, 0);
+    assert.strictEqual(hbMain.frameOutOfBounds, 0);
+    assert.strictEqual(hbMain.textToFrameMismatches, 0);
+    assert.strictEqual(hbMain.postTableOutOfBounds, 0);
+    assert.strictEqual(hbMain.rowOverlapCount, 0);
+
+    // 5b. Contraste complementar: insuficiência localizada em R1 com hardBreak reverte apenas R1 preservando R0 e continuidade
+    const hbInsuff = await audit3x1(page, 'MX1_HARDBREAK_INSUFF_CONTRAST', build3x1(
+      makeParas('R0C0', 44),
+      [{
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: makeSegs('P', 1, 36, 'prefixo extenso de contraste em R1.') },
+          { type: 'hardBreak' },
+          { type: 'hardBreak' },
+          { type: 'text', text: makeSegs('S', 1, 140, 'sufixo muito longo para exceder o teto de duas fronteiras internas em R1.') },
+        ],
+      }]
+    ));
+    assert.strictEqual(hbInsuff.docEqual, true);
+    assert(hbInsuff.diagnostics.some(d => d.code === 'TABLE_INTRAROW_UNSUPPORTED' && d.message.includes('Linha excedeu o limite de 2 fronteiras internas')));
+    assert.strictEqual(hbInsuff.perRow[0].framesCount, 2);
+    assert.strictEqual(hbInsuff.perRow[1].framesCount, 0);
+    assert.strictEqual(hbInsuff.rowEval.refusedUnitContinuities[0].revertedInternalSplits, 2);
+    assert.strictEqual(hbInsuff.rowEval.refusedUnitContinuities[0].status, 'catchup_achieved');
+    assert.deepStrictEqual(hbInsuff.perRow[2].sheets, [4]);
+    assert.strictEqual(hbInsuff.postTableOutOfBounds, 0);
 
     // 6. P-02 Controle funcional estritamente intraparágrafo em R1 (1 único nó paragraph longo, sem hardBreak)
     const singleLongPara = await audit3x1(page, 'MX1_SINGLE_LONG_PARA_INTRAPAR', build3x1(makeParas('R0C0', 14), makeLongSinglePara('R1LP', 48)));
@@ -345,7 +436,8 @@ async function audit3x1(page, label, doc) {
       shifted: { pages: shifted.pages, breaks: shifted.breaks.map(b => b.pos), r1Frames: shifted.perRow[1].framesCount, frameOutOfBounds: shifted.frameOutOfBounds },
       priorSplit: { pages: priorSplit.pages, breaks: priorSplit.breaks.map(b => b.pos), r0Frames: priorSplit.perRow[0].framesCount, r1Frames: priorSplit.perRow[1].framesCount },
       insuff: { pages: insuff.pages, reverted: insuff.rowEval.refusedUnitContinuities[0].revertedInternalSplits, r0Frames: insuff.perRow[0].framesCount, r1Frames: insuff.perRow[1].framesCount, r2Sheets: insuff.perRow[2].sheets, limitMsg: limitDiag.message },
-      hbExcl: { diagCodes: hbExcl.diagnostics.map(d => d.code), r1Frames: hbExcl.perRow[1].framesCount },
+      hbMain: { pages: hbMain.pages, breakPos: hbBr0.pos, brs: hbMain.r1DocInspection.brs, r1Frames: hbMain.perRow[1].framesCount, r1Spacers: hbMain.perRow[1].spacersCount, frameOutOfBounds: hbMain.frameOutOfBounds, outOfBoundsLines: hbMain.outOfBoundsLines },
+      hbInsuff: { pages: hbInsuff.pages, reverted: hbInsuff.rowEval.refusedUnitContinuities[0].revertedInternalSplits, r0Frames: hbInsuff.perRow[0].framesCount, r1Frames: hbInsuff.perRow[1].framesCount, r2Sheets: hbInsuff.perRow[2].sheets, postTableOutOfBounds: hbInsuff.postTableOutOfBounds },
       singleLongPara: {
         pages: singleLongPara.pages,
         sheets: singleLongPara.sheets,
