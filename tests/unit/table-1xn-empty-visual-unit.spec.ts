@@ -129,7 +129,7 @@ function mockElementBox(el: HTMLElement | null, box: { top: number; bottom: numb
 }
 
 describe('ED-1XN-EMPTY-VISUAL-UNIT — Tabela 1×N com dois nós hardBreak consecutivos', () => {
-    it('1. Preserva chamadores compartilhados de elegibilidade: admite hardBreak em 1×N (integral e coordenado) e M×N e preserva recusa em 1×1', () => {
+    it('1. Preserva chamadores compartilhados de elegibilidade: admite hardBreak em 1×N (integral e coordenado), 1×1 (guarda especializada) e M×N', () => {
         const doc1x2DoubleHb = {
             type: 'doc',
             content: [{
@@ -207,7 +207,7 @@ describe('ED-1XN-EMPTY-VISUAL-UNIT — Tabela 1×N com dois nós hardBreak conse
         expect(controller.isEligibleFlatSingleRowMultiCellTable(candBold, ADMITTED_MARKS)).toBe(false);
         expect(controller.isEligibleFlatSingleRowMultiCellTable(candBold, undefined)).toBe(true);
 
-        // Chamador 3 (1x1) permanece inalterado (recusa hardBreak)
+        // Chamador 3 (1x1): guarda especializada admite hardBreak preservando verificação posterior de M×N
         editor.commands.setContent({
             type: 'doc',
             content: [{
@@ -224,7 +224,7 @@ describe('ED-1XN-EMPTY-VISUAL-UNIT — Tabela 1×N com dois nós hardBreak conse
                 }],
             }],
         });
-        expect(controller.isEligibleFlatSingleCellTable(tableCandidate(editor, 0))).toBe(false);
+        expect(controller.isEligibleFlatSingleCellTable(tableCandidate(editor, 0))).toBe(true);
 
         // Chamador 4 (M×N) agora admite hardBreak preservando a abrangência global da guarda
         editor.commands.setContent({
