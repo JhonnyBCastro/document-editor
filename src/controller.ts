@@ -2237,7 +2237,7 @@ export class PaginationController {
         if (tableNode.childCount !== 1) return false;
         const rowNode = tableNode.firstChild;
         if (!rowNode || rowNode.type.name !== 'tableRow' || rowNode.childCount !== 1) return false;
-        return isFlatParagraphCell(rowNode.firstChild, ADMITTED_VISUAL_TEXT_MARKS);
+        return isFlatParagraphCell(rowNode.firstChild, ADMITTED_VISUAL_TEXT_MARKS, { allowHardBreak: true });
     }
 
     private isEligibleFlatSingleRowMultiCellTable(candidate: BreakCandidate, admittedMarks?: ReadonlySet<string>): boolean {
@@ -3676,7 +3676,7 @@ export class PaginationController {
                         }
 
                         if (lastFittingIdx >= 0 && lastFittingIdx + 1 < lines.length) {
-                            const splitPos = this.findFirstPosOnVisualLine(paraDom, lines[lastFittingIdx + 1]);
+                            const splitPos = this.findFirstPosOnVisualLine(paraDom, lines[lastFittingIdx + 1], { includeHardBreak: true });
                             if (splitPos !== null && splitPos > currentLastBreakPos) {
                                 if (existingCellIntrapars >= MAX_INTRAPAR_BREAKS_PER_CELL) {
                                     return {
