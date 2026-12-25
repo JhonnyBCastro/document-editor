@@ -707,10 +707,343 @@ async function run() {
     assert.strictEqual(aTp6.uncontainedBlocks, 0, 'TP-01 estado 6: blocos fora da área útil');
     assert(sTp6.breaks.some(b => b.origin === 'manual' && b.reasons.includes('manual_page_break')), 'TP-01 estado 6: quebra manual canônica preservada');
 
+    // 8. Tabela plana 1×1 com dois hardBreak consecutivos: fragmentação interna (split) e transporte de entrada (B.1-02)
+    const build1x1ConsecHbDoc = (preCount) => {
+      const preParas = Array.from({ length: preCount }, (_, i) => ({
+        type: 'paragraph',
+        content: [{ type: 'text', text: `PRE-${String(i + 1).padStart(3, '0')} texto linear prévio simples para calibração de residual em 1×1.` }],
+      }));
+      const makeHbSegs = (prefix, count, suffix) =>
+        Array.from({ length: count }, (_, i) => `${prefix}-${String(i + 1).padStart(3, '0')} ${suffix}`).join(' ');
+      return {
+        type: 'doc',
+        content: [
+          ...preParas,
+          {
+            type: 'table',
+            content: [{
+              type: 'tableRow',
+              content: [{
+                type: 'tableCell',
+                attrs: { colspan: 1, rowspan: 1, colwidth: null, align: null },
+                content: [{
+                  type: 'paragraph',
+                  content: [
+                    { type: 'text', text: makeHbSegs('P', 28, 'prefixo longo 1×1 até a unidade visual vazia.') },
+                    { type: 'hardBreak' },
+                    { type: 'hardBreak' },
+                    { type: 'text', text: makeHbSegs('S', 28, 'sufixo contínuo posterior aos dois hardBreak consecutivos.') },
+                  ],
+                }],
+              }],
+            }],
+          },
+          { type: 'paragraph', content: [{ type: 'text', text: 'Parágrafo posterior 1 após tabela 1×1.' }] },
+          { type: 'paragraph', content: [{ type: 'text', text: 'Parágrafo posterior 2 após tabela 1×1.' }] },
+        ],
+      };
+    };
+
+    const audit1x1HardBreakScenario = async (expectedDoc, snap, label) => {
+      return page.evaluate(({ d, s, scLabel }) => {
+        const SUBPIXEL_TOL = 0.5;
+        const BORDER_TOL = 1.5;
+        const VISUAL_LINE_MERGE_TOL = 1;
+        const suite = window.__fragSuite;
+        const view = suite.instance.editor.view;
+        const pmDoc = view.state.doc;
+        const expectedSchemaDoc = suite.instance.editor.schema.nodeFromJSON(d);
+        const docEqual =
+          pmDoc.eq(expectedSchemaDoc) &&
+          JSON.stringify(expectedSchemaDoc.toJSON()) === JSON.stringify(suite.instance.editor.getJSON());
+
+        const sheets = Array.from(document.querySelectorAll('.document-presentation-sheet')).map((sh, idx) => {
+          const r = sh.getBoundingClientRect();
+          return {
+            idx,
+            usable: {
+              left: Number((r.left + 96).toFixed(2)),
+              right: Number((r.right - 96).toFixed(2)),
+              top: Number((r.top + 96).toFixed(2)),
+              bottom: Number((r.bottom - 96).toFixed(2)),
+            },
+          };
+        });
+
+        const evalBox = (box, tol) => {
+          const hits = [];
+          let bestDelta = Infinity;
+          let bestSheet = -1;
+          for (const sh of sheets) {
+            const worst = Math.max(
+              sh.usable.top - box.top,
+              box.bottom - sh.usable.bottom,
+              sh.usable.left - box.left,
+              box.right - sh.usable.right
+            );
+            if (worst <= tol) hits.push(sh.idx);
+            if (worst < bestDelta) { bestDelta = worst; bestSheet = sh.idx; }
+          }
+          return {
+            singleSheet: hits.length === 1,
+            sheetIdx: hits.length === 1 ? hits[0] : bestSheet,
+            worstDelta: Number(bestDelta.toFixed(2)),
+          };
+        };
+
+        const docHardBreaks = [];
+        let tablePos = -1;
+        pmDoc.descendants((node, pos) => {
+          if (node.type.name === 'table' && tablePos === -1) tablePos = pos;
+          if (node.type.name === 'hardBreak') docHardBreaks.push({ pos });
+        });
+
+        const td = document.querySelector('.ProseMirror td');
+        const rawTextRects = [];
+        if (td) {
+          const w = document.createTreeWalker(td, NodeFilter.SHOW_TEXT, {
+            acceptNode: n => (
+              n.parentElement?.closest('.page-break-widget, .document-cell-fragment-overlay')
+                ? NodeFilter.FILTER_REJECT
+                : (n.textContent?.trim()?.length ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT)
+            ),
+          });
+          const rng = document.createRange();
+          let tn;
+          while ((tn = w.nextNode())) {
+            rng.selectNodeContents(tn);
+            for (const lr of Array.from(rng.getClientRects())) {
+              if (lr.width <= 0.1 || lr.height <= 0.1) continue;
+              rawTextRects.push({
+                top: lr.top,
+                bottom: lr.bottom,
+                left: lr.left,
+                right: lr.right,
+                sample: tn.textContent.slice(0, 24),
+              });
+            }
+          }
+        }
+
+        const cellVisualLines = [];
+        for (const rc of rawTextRects) {
+          const midY = (rc.top + rc.bottom) / 2;
+          const existing = cellVisualLines.find(vl => midY >= vl.top - VISUAL_LINE_MERGE_TOL && midY <= vl.bottom + VISUAL_LINE_MERGE_TOL);
+          if (existing) {
+            existing.top = Math.min(existing.top, rc.top);
+            existing.bottom = Math.max(existing.bottom, rc.bottom);
+            existing.left = Math.min(existing.left, rc.left);
+            existing.right = Math.max(existing.right, rc.right);
+          } else {
+            cellVisualLines.push({ ...rc });
+          }
+        }
+        const cellVisualLineMetrics = cellVisualLines.map(vl => {
+          const es = evalBox(vl, SUBPIXEL_TOL);
+          return {
+            top: Number(vl.top.toFixed(2)),
+            bottom: Number(vl.bottom.toFixed(2)),
+            sheetIdx: es.sheetIdx,
+            singleSheet: es.singleSheet,
+            sample: vl.sample,
+          };
+        });
+
+        const effectiveBrEls = td
+          ? Array.from(td.querySelectorAll('p br')).filter(
+              br => !br.classList.contains('ProseMirror-trailingBreak') && !br.closest('.page-break-widget, .document-cell-fragment-overlay')
+            )
+          : [];
+
+        const domEffectiveBrs = effectiveBrEls.map((br, idx) => {
+          const rng = document.createRange();
+          rng.selectNode(br);
+          const rc = rng.getClientRects()[0] ?? br.getBoundingClientRect();
+          const es = evalBox(rc, SUBPIXEL_TOL);
+          return {
+            idx,
+            top: Number(rc.top.toFixed(2)),
+            bottom: Number(rc.bottom.toFixed(2)),
+            width: Number(rc.width.toFixed(2)),
+            height: Number(rc.height.toFixed(2)),
+            sheetIdx: es.sheetIdx,
+            singleSheet: es.singleSheet,
+            worstDelta: es.worstDelta,
+          };
+        });
+
+        const brDocCorrelations = docHardBreaks.map((hb, idx) => {
+          const nodeDom = view.nodeDOM(hb.pos);
+          const isDomBr = nodeDom?.nodeType === 1 && nodeDom.tagName === 'BR';
+          const effectiveEl = effectiveBrEls[idx] || null;
+          const effectiveBr = domEffectiveBrs[idx] || null;
+          return {
+            idx,
+            docPos: hb.pos,
+            matchedDomBr: Boolean(isDomBr && effectiveEl && nodeDom === effectiveEl && effectiveBr),
+            geom: effectiveBr,
+          };
+        });
+
+        let prefixLastVisualLine = null;
+        let suffixFirstVisualLine = null;
+        if (domEffectiveBrs.length >= 2) {
+          const firstBrTop = domEffectiveBrs[0].top;
+          const lastBrBottom = domEffectiveBrs[domEffectiveBrs.length - 1].bottom;
+          for (const vl of cellVisualLineMetrics) {
+            if (vl.bottom <= firstBrTop + VISUAL_LINE_MERGE_TOL && (!prefixLastVisualLine || vl.top > prefixLastVisualLine.top)) {
+              prefixLastVisualLine = vl;
+            }
+            if (vl.top >= lastBrBottom - VISUAL_LINE_MERGE_TOL && (!suffixFirstVisualLine || vl.top < suffixFirstVisualLine.top)) {
+              suffixFirstVisualLine = vl;
+            }
+          }
+        }
+
+        const emptyVisualUnitOccupation = (domEffectiveBrs.length >= 2 && prefixLastVisualLine && suffixFirstVisualLine)
+          ? {
+              prefixLastLine: prefixLastVisualLine,
+              br0: domEffectiveBrs[0],
+              br1: domEffectiveBrs[1],
+              suffixFirstLine: suffixFirstVisualLine,
+              br1ToSuffixTopDelta: Number((suffixFirstVisualLine.top - domEffectiveBrs[1].top).toFixed(2)),
+              br1ToSuffixGap: Number((suffixFirstVisualLine.top - domEffectiveBrs[1].bottom).toFixed(2)),
+              br0ToBr1SameSheet: domEffectiveBrs[0].sheetIdx === domEffectiveBrs[1].sheetIdx,
+              br1ToSuffixSameSheet: domEffectiveBrs[1].sheetIdx === suffixFirstVisualLine.sheetIdx,
+            }
+          : null;
+
+        const spacers = td
+          ? Array.from(td.querySelectorAll('.page-break-widget[data-intrapar-spacer="true"]')).map(el => {
+              const r = el.getBoundingClientRect();
+              return {
+                top: Number(r.top.toFixed(2)),
+                bottom: Number(r.bottom.toFixed(2)),
+                heightRect: Number(r.height.toFixed(2)),
+                heightStyle: el.style.height,
+                insideParagraph: Boolean(el.closest('p')),
+                overlapsCellVisualLines: cellVisualLineMetrics.filter(vl => vl.top < r.bottom - 0.5 && vl.bottom > r.top + 0.5).length,
+              };
+            })
+          : [];
+
+        const firstTable = document.querySelector('.ProseMirror table');
+        const postTable = Array.from(document.querySelectorAll('.ProseMirror > p'))
+          .filter(p => firstTable && Boolean(firstTable.compareDocumentPosition(p) & Node.DOCUMENT_POSITION_FOLLOWING))
+          .map(p => {
+            const r = p.getBoundingClientRect();
+            const es = evalBox(r, SUBPIXEL_TOL);
+            return {
+              text: (p.textContent || '').slice(0, 32),
+              sheetIdx: es.sheetIdx,
+              singleSheet: es.singleSheet,
+              top: Number(r.top.toFixed(2)),
+              bottom: Number(r.bottom.toFixed(2)),
+            };
+          });
+
+        const breaksResolved = (s.breaks || []).map(b => {
+          const res = pmDoc.resolve(b.pos);
+          const nodeAt = pmDoc.nodeAt(b.pos);
+          return {
+            pos: b.pos,
+            reasons: b.reasons,
+            disp: b.effectiveDisplacement,
+            parentType: res.parent.type.name,
+            parentOffset: res.parentOffset,
+            nodeBeforeType: res.nodeBefore?.type?.name ?? null,
+            nodeAfterType: res.nodeAfter?.type?.name ?? null,
+            nodeAtType: nodeAt?.type?.name ?? null,
+          };
+        });
+
+        return {
+          label: scLabel,
+          tolerances: { subpixelTol: SUBPIXEL_TOL, borderTol: BORDER_TOL, visualLineMergeTol: VISUAL_LINE_MERGE_TOL },
+          docEqualScope: 'schema_nodeFromJSON_pmDoc_eq_and_getJSON',
+          docEqual,
+          tablePos,
+          pages: s.pages.length,
+          diagnostics: s.diagnostics,
+          breaksResolved,
+          rawTextRectsCount: rawTextRects.length,
+          visualLinesCount: cellVisualLineMetrics.length,
+          cellSheetIndices: Array.from(new Set(cellVisualLineMetrics.map(v => v.sheetIdx))).sort((a, b) => a - b),
+          docHardBreaks,
+          domEffectiveBrs,
+          brDocCorrelations,
+          emptyVisualUnitOccupation,
+          spacers,
+          postTable,
+        };
+      }, { d: expectedDoc, s: snap, scLabel: label });
+    };
+
+    // 8A. Fragmentação interna 1×1 entre dois hardBreak consecutivos
+    const docHb1x1Split = build1x1ConsecHbDoc(14);
+    const sHbSplit = await settleDoc(page, docHb1x1Split);
+    const aHbSplit = await auditContainment2D(page);
+    const obsHbSplit = await audit1x1HardBreakScenario(docHb1x1Split, sHbSplit, 'HB-1X1-SPLIT');
+
+    assert.strictEqual(obsHbSplit.docEqual, true, 'HB-1X1-SPLIT: igualdade documental no schema esperada');
+    assert.strictEqual(obsHbSplit.diagnostics.length, 0, 'HB-1X1-SPLIT: sem diagnósticos');
+    assert.strictEqual(obsHbSplit.breaksResolved.length, 1, 'HB-1X1-SPLIT: exatamente 1 quebra publicada esperada');
+    assert(obsHbSplit.breaksResolved[0].reasons.includes('table_cell_intrapar_split'), 'HB-1X1-SPLIT: motivo table_cell_intrapar_split esperado');
+    assert.strictEqual(obsHbSplit.docHardBreaks.length, 2, 'HB-1X1-SPLIT: dois hardBreak documentais esperados');
+    assert.strictEqual(obsHbSplit.domEffectiveBrs.length, 2, 'HB-1X1-SPLIT: dois <br> efetivos no DOM esperados (excluindo trailingBreak e widgets)');
+    assert(obsHbSplit.brDocCorrelations.every(c => c.matchedDomBr), 'HB-1X1-SPLIT: correlação 1:1 documento <-> <br> DOM esperada');
+    assert.strictEqual(obsHbSplit.docHardBreaks[0].pos + 1, obsHbSplit.docHardBreaks[1].pos, 'HB-1X1-SPLIT: hardBreaks consecutivos esperados');
+    assert.strictEqual(obsHbSplit.breaksResolved[0].pos, obsHbSplit.docHardBreaks[1].pos, 'HB-1X1-SPLIT: fronteira deve coincidir com o 2º hardBreak entre os dois <br>');
+    assert.strictEqual(obsHbSplit.breaksResolved[0].nodeBeforeType, 'hardBreak', 'HB-1X1-SPLIT: nó anterior à fronteira deve ser hardBreak');
+    assert.strictEqual(obsHbSplit.breaksResolved[0].nodeAfterType, 'hardBreak', 'HB-1X1-SPLIT: nó na fronteira deve ser hardBreak');
+    assert.strictEqual(obsHbSplit.domEffectiveBrs[0].sheetIdx, 0, 'HB-1X1-SPLIT: 1º <br> deve permanecer na folha 0');
+    assert.strictEqual(obsHbSplit.domEffectiveBrs[0].singleSheet, true, 'HB-1X1-SPLIT: 1º <br> deve estar contido em folha única');
+    assert.strictEqual(obsHbSplit.domEffectiveBrs[1].sheetIdx, 1, 'HB-1X1-SPLIT: 2º <br> deve materializar na folha 1');
+    assert.strictEqual(obsHbSplit.domEffectiveBrs[1].singleSheet, true, 'HB-1X1-SPLIT: 2º <br> deve estar contido em folha única');
+    assert(obsHbSplit.emptyVisualUnitOccupation, 'HB-1X1-SPLIT: métricas da unidade visual vazia esperadas');
+    assert.strictEqual(obsHbSplit.emptyVisualUnitOccupation.br0ToBr1SameSheet, false, 'HB-1X1-SPLIT: unidade vazia dividida entre folhas 0 e 1');
+    assert.strictEqual(obsHbSplit.emptyVisualUnitOccupation.br1ToSuffixSameSheet, true, 'HB-1X1-SPLIT: sufixo e 2º <br> na mesma folha 1');
+    assert(obsHbSplit.domEffectiveBrs[1].height > 0, 'HB-1X1-SPLIT: altura efetiva do 2º <br> deve ser > 0');
+    assert(obsHbSplit.emptyVisualUnitOccupation.br1ToSuffixTopDelta > obsHbSplit.domEffectiveBrs[1].height, 'HB-1X1-SPLIT: passo vertical da unidade visual vazia não pode colapsar');
+    assert(obsHbSplit.emptyVisualUnitOccupation.br1ToSuffixGap > 0, 'HB-1X1-SPLIT: vão vertical abaixo do 2º <br> deve ser > 0');
+    assertFragmentedStateConsistency(sHbSplit, aHbSplit, 'HB-1X1-SPLIT');
+    assert.strictEqual(obsHbSplit.spacers.length, 1, 'HB-1X1-SPLIT: 1 espaçador intraparágrafo esperado');
+    assert.strictEqual(obsHbSplit.spacers[0].insideParagraph, true, 'HB-1X1-SPLIT: espaçador deve estar dentro do parágrafo da célula');
+    assert.strictEqual(obsHbSplit.spacers[0].overlapsCellVisualLines, 0, 'HB-1X1-SPLIT: espaçador não deve sobrepor linhas visuais');
+    assert.strictEqual(obsHbSplit.postTable.length, 2, 'HB-1X1-SPLIT: 2 parágrafos pós-tabela esperados');
+    assert(obsHbSplit.postTable.every(p => p.sheetIdx === 1 && p.singleSheet), 'HB-1X1-SPLIT: parágrafos pós-tabela contidos na folha 1');
+
+    // 8B. Transporte de entrada 1×1 com dois hardBreak consecutivos (sem fronteira interna)
+    const docHb1x1Transport = build1x1ConsecHbDoc(24);
+    const sHbTransport = await settleDoc(page, docHb1x1Transport);
+    const aHbTransport = await auditContainment2D(page);
+    const obsHbTransport = await audit1x1HardBreakScenario(docHb1x1Transport, sHbTransport, 'HB-1X1-TRANSPORT');
+
+    assert.strictEqual(obsHbTransport.docEqual, true, 'HB-1X1-TRANSPORT: igualdade documental no schema esperada');
+    assert.strictEqual(obsHbTransport.diagnostics.length, 0, 'HB-1X1-TRANSPORT: sem diagnósticos');
+    assert(obsHbTransport.breaksResolved.some(b => b.reasons.includes('table_cell_start_transport') && b.pos === obsHbTransport.tablePos), 'HB-1X1-TRANSPORT: transporte integral de entrada table_cell_start_transport esperado');
+    assertObsoleteEffectsRemoved(sHbTransport, aHbTransport, 'HB-1X1-TRANSPORT');
+    assert.deepStrictEqual(obsHbTransport.cellSheetIndices, [1], 'HB-1X1-TRANSPORT: tabela inteira deve residir na folha 1');
+    assert.strictEqual(obsHbTransport.docHardBreaks.length, 2, 'HB-1X1-TRANSPORT: dois hardBreak documentais esperados');
+    assert.strictEqual(obsHbTransport.domEffectiveBrs.length, 2, 'HB-1X1-TRANSPORT: dois <br> efetivos no DOM esperados');
+    assert(obsHbTransport.brDocCorrelations.every(c => c.matchedDomBr), 'HB-1X1-TRANSPORT: correlação 1:1 documento <-> <br> DOM esperada');
+    assert(obsHbTransport.domEffectiveBrs.every(b => b.sheetIdx === 1 && b.singleSheet && b.height > 0), 'HB-1X1-TRANSPORT: ambos os <br> devem residir contidos na folha 1');
+    assert(obsHbTransport.emptyVisualUnitOccupation, 'HB-1X1-TRANSPORT: métricas da unidade visual vazia esperadas');
+    assert.strictEqual(obsHbTransport.emptyVisualUnitOccupation.br0ToBr1SameSheet, true, 'HB-1X1-TRANSPORT: ambos os <br> na folha 1');
+    assert.strictEqual(obsHbTransport.emptyVisualUnitOccupation.br1ToSuffixSameSheet, true, 'HB-1X1-TRANSPORT: sufixo na folha 1 com os <br>');
+    assert(obsHbTransport.emptyVisualUnitOccupation.br1ToSuffixTopDelta > obsHbTransport.domEffectiveBrs[1].height, 'HB-1X1-TRANSPORT: passo vertical da unidade vazia preservado');
+    assert(obsHbTransport.emptyVisualUnitOccupation.br1ToSuffixGap > 0, 'HB-1X1-TRANSPORT: vão vertical abaixo do 2º <br> > 0');
+    assert.strictEqual(aHbTransport.uncontainedLines, 0, 'HB-1X1-TRANSPORT: nenhuma linha visual fora da área útil');
+    assert.strictEqual(aHbTransport.uncontainedBlocks, 0, 'HB-1X1-TRANSPORT: nenhum bloco fora da área útil');
+    assert.strictEqual(obsHbTransport.postTable.length, 2, 'HB-1X1-TRANSPORT: 2 parágrafos pós-tabela esperados');
+    assert(obsHbTransport.postTable.every(p => p.singleSheet), 'HB-1X1-TRANSPORT: continuidade pós-tabela contida nas folhas');
+
+    console.log('HB_1X1_E2E_PASS', JSON.stringify({ split: obsHbSplit, transport: obsHbTransport }));
+
     assert.strictEqual(consoleErrors.length, 0, `Erros no console: ${consoleErrors.join('; ')}`);
     assert.strictEqual(pageErrors.length, 0, `Exceções na página: ${pageErrors.join('; ')}`);
 
-    console.log('TABLE_CELL_FRAGMENTATION_SUITE: PASS (CP-01 2D + CP-02 + CV-03/TP-03 + RC-02/RC-03 + TP-01/TP-02)');
+    console.log('TABLE_CELL_FRAGMENTATION_SUITE: PASS (CP-01 2D + CP-02 + CV-03/TP-03 + RC-02/RC-03 + TP-01/TP-02 + HB-1X1-SPLIT/TRANSPORT)');
   } finally {
     await browser.close();
     await server.close();

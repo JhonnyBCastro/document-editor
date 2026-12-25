@@ -169,7 +169,7 @@ function make3x2Doc(opts?: { r2Bold?: boolean; r1List?: boolean }) {
 }
 
 describe('ED-MXN-EMPTY-VISUAL-UNIT — Linha intermediária 3×2 com dois hardBreak consecutivos', () => {
-    it('1. Preserva abrangência global da guarda M×N e escopo dos chamadores compartilhados (1×1 segue fechado)', () => {
+    it('1. Preserva abrangência global da guarda M×N e escopo dos chamadores compartilhados (guarda especializada 1×1 admite hardBreak)', () => {
         const { editor, controller } = createHarness(make3x2Doc());
         const candEligible = tableCandidate(editor);
         expect(controller.isEligibleFlatMultiRowMultiCellTable(candEligible, ADMITTED_MARKS)).toBe(true);
@@ -181,7 +181,7 @@ describe('ED-MXN-EMPTY-VISUAL-UNIT — Linha intermediária 3×2 com dois hardBr
         editor.commands.setContent(make3x2Doc({ r1List: true }));
         expect(controller.isEligibleFlatMultiRowMultiCellTable(tableCandidate(editor), ADMITTED_MARKS)).toBe(false);
 
-        // Chamador irmão 1×1 (resolveSingleCellIntraparBreak) continua recusando hardBreak
+        // Chamador irmão 1×1 (isEligibleFlatSingleCellTable) passa a admitir hardBreak na guarda especializada
         editor.commands.setContent({
             type: 'doc',
             content: [{
@@ -198,7 +198,7 @@ describe('ED-MXN-EMPTY-VISUAL-UNIT — Linha intermediária 3×2 com dois hardBr
                 }],
             }],
         });
-        expect(controller.isEligibleFlatSingleCellTable(tableCandidate(editor))).toBe(false);
+        expect(controller.isEligibleFlatSingleCellTable(tableCandidate(editor))).toBe(true);
     });
 
     it('2. Reconhecimento local em R1 (isMultiRow=true) resolve a posição entre os dois <br> sem contaminar 1×1', () => {
