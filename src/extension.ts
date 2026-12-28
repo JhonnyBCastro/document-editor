@@ -11,6 +11,37 @@ interface PaginationPluginState {
     lastPublicationToken?: symbol;
     lastPublicationDoc?: any;
     invalidatedByDocChange?: boolean;
+    lastDirtyPos?: number | null;
+}
+
+function computeTransactionMinDirtyPos(tr: any): number {
+    if (!tr || !Array.isArray(tr.steps) || tr.steps.length === 0) {
+        return 0;
+    }
+    let minPos = Infinity;
+    for (let i = 0; i < tr.steps.length; i++) {
+        const step = tr.steps[i];
+        let stepPos: number | null = null;
+        if (step && typeof step.from === 'number' && Number.isFinite(step.from)) {
+            stepPos = step.from;
+        } else if (step && typeof step.pos === 'number' && Number.isFinite(step.pos)) {
+            stepPos = step.pos;
+        }
+        if (stepPos === null) {
+            return 0;
+        }
+        if (stepPos < minPos) {
+            minPos = stepPos;
+        }
+        const map = tr.mapping?.maps?.[i];
+        if (map && typeof map.forEach === 'function') {
+            map.forEach((oldStart: number, _oldEnd: number, newStart: number) => {
+                if (oldStart < minPos) minPos = oldStart;
+                if (newStart < minPos) minPos = newStart;
+            });
+        }
+    }
+    return Number.isFinite(minPos) && minPos >= 0 ? minPos : 0;
 }
 
 interface PaginationPublicationPayload {
@@ -92,10 +123,12 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                 settingsChanged,
                                 lastPublicationToken: meta.token,
                                 lastPublicationDoc: tr.doc,
-                                invalidatedByDocChange: false
+                                invalidatedByDocChange: false,
+                                lastDirtyPos: null
                             };
                         }
                         const mappedDecorations = pluginState.decorations.map(tr.mapping, tr.doc);
+                        const lastDirtyPos = tr.docChanged ? computeTransactionMinDirtyPos(tr) : null;
                         if (
                             activePublishAttempt &&
                             activePublishAttempt.appliedOnTargetDoc &&
@@ -109,7 +142,8 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                     settingsChanged,
                                     lastPublicationToken: pluginState.lastPublicationToken,
                                     lastPublicationDoc: pluginState.lastPublicationDoc,
-                                    invalidatedByDocChange: true
+                                    invalidatedByDocChange: true,
+                                    lastDirtyPos
                                 };
                             }
                             return {
@@ -117,12 +151,14 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                 settingsChanged,
                                 lastPublicationToken: pluginState.lastPublicationToken,
                                 lastPublicationDoc: pluginState.lastPublicationDoc,
-                                invalidatedByDocChange: pluginState.invalidatedByDocChange
+                                invalidatedByDocChange: pluginState.invalidatedByDocChange,
+                                lastDirtyPos
                             };
                         }
                         return {
                             decorations: mappedDecorations,
-                            settingsChanged
+                            settingsChanged,
+                            lastDirtyPos
                         };
                     }
                 },
@@ -240,7 +276,11 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                 !state.doc.eq(prevState.doc)
                             );
                             if (docChanged || pluginState?.settingsChanged) {
-                                controller.notifyExternalDocumentChange();
+                                const forceFull = Boolean(pluginState?.settingsChanged);
+                                const dirtyPos = forceFull
+                                    ? 0
+                                    : (typeof pluginState?.lastDirtyPos === 'number' ? pluginState.lastDirtyPos : 0);
+                                controller.notifyExternalDocumentChange(dirtyPos, forceFull);
                             }
                         },
                         destroy: () => {
