@@ -128,7 +128,13 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                             };
                         }
                         const mappedDecorations = pluginState.decorations.map(tr.mapping, tr.doc);
-                        const lastDirtyPos = tr.docChanged ? computeTransactionMinDirtyPos(tr) : null;
+                        let lastDirtyPos: number | null = pluginState.lastDirtyPos ?? null;
+                        if (tr.docChanged) {
+                            const trDirty = computeTransactionMinDirtyPos(tr);
+                            lastDirtyPos = lastDirtyPos === null ? trDirty : Math.min(lastDirtyPos, trDirty);
+                        } else {
+                            lastDirtyPos = null;
+                        }
                         if (
                             activePublishAttempt &&
                             activePublishAttempt.appliedOnTargetDoc &&

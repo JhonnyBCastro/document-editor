@@ -76,6 +76,7 @@ export function createDocumentPresentation(host: HTMLElement, options?: Document
 
     let activeDisposers: Disposer[] = [];
     let isDisposing = false;
+    let renderEpoch = 0;
 
     const disposeAll = () => {
         if (isDisposing) return;
@@ -107,13 +108,17 @@ export function createDocumentPresentation(host: HTMLElement, options?: Document
             if (!container || isDisposing) {
                 throw new Error("Cannot render: presentation is currently disposing resources.");
             }
-            
+
+            const epoch = ++renderEpoch;
             disposeAll();
+            if (destroyed || epoch !== renderEpoch || !container) {
+                return;
+            }
             container.innerHTML = '';
 
             const totalPages = snapshot.pages.length;
-            const hasHeader = Boolean(options?.renderHeader);
-            const hasFooter = Boolean(options?.renderFooter);
+            const renderHeader = options?.renderHeader;
+            const renderFooter = options?.renderFooter;
             const fragment = document.createDocumentFragment();
             const pendingCallbacks: Array<{
                 region: 'header' | 'footer';
@@ -133,7 +138,7 @@ export function createDocumentPresentation(host: HTMLElement, options?: Document
                 sheet.style.height = `${page.sheetRect.height}px`;
                 fragment.appendChild(sheet);
 
-                if (hasHeader) {
+                if (renderHeader) {
                     const header = document.createElement('div');
                     header.className = 'document-presentation-header';
                     header.setAttribute('data-region', 'header');
@@ -156,7 +161,7 @@ export function createDocumentPresentation(host: HTMLElement, options?: Document
                     });
                 }
 
-                if (hasFooter) {
+                if (renderFooter) {
                     const footer = document.createElement('div');
                     footer.className = 'document-presentation-footer';
                     footer.setAttribute('data-region', 'footer');
@@ -181,24 +186,37 @@ export function createDocumentPresentation(host: HTMLElement, options?: Document
             }
 
             // Insere todas as superfícies em uma única mutação DOM antes dos callbacks
-            container!.appendChild(fragment);
+            container.appendChild(fragment);
 
             for (let i = 0; i < pendingCallbacks.length; i++) {
+                if (destroyed || epoch !== renderEpoch) break;
                 const item = pendingCallbacks[i];
                 const disposer = item.region === 'header'
-                    ? options!.renderHeader!(item.context, item.mount)
-                    : options!.renderFooter!(item.context, item.mount);
-                if (typeof disposer === 'function') activeDisposers.push(disposer);
+                    ? renderHeader!(item.context, item.mount)
+                    : renderFooter!(item.context, item.mount);
+                if (typeof disposer === 'function') {
+                    if (destroyed || epoch !== renderEpoch) {
+                        try {
+                            disposer();
+                        } catch (e) {
+                            console.error("DocumentPresentation: error executing disposer", e);
+                        }
+                        break;
+                    }
+                    activeDisposers.push(disposer);
+                }
             }
         },
         clear() {
             if (destroyed || isDisposing) return;
+            renderEpoch++;
             disposeAll();
             container!.innerHTML = '';
         },
         destroy() {
             if (destroyed || isDisposing) return;
             destroyed = true;
+            renderEpoch++;
             try {
                 disposeAll();
             } finally {
