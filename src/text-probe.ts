@@ -6,6 +6,9 @@ import type { EditorView } from '@tiptap/pm/view';
  * At boundaries, in bidi text or on ambiguous geometry, defer to the view.
  */
 export function createTextProbe(view: EditorView) {
+    // Composition may temporarily detach the DOM text from the model.
+    if (view.composing) return (pos: number) => view.coordsAtPos(pos);
+
     let text: Text | undefined;
     let start = 0;
     let value = '';
@@ -17,7 +20,7 @@ export function createTextProbe(view: EditorView) {
             text.data !== value || !text.isConnected) {
             text = undefined;
             const { node, offset } = view.domAtPos(pos, 1);
-            if (node.nodeType !== 3 || offset <= 0 || offset >= (node as Text).length) return;
+            if (node.nodeType !== 3 || offset <= 0 || offset >= (node as Text).length || !node.isConnected) return;
             text = node as Text;
             start = pos - offset;
             value = text.data;
