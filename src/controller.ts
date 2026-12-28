@@ -2,6 +2,7 @@
 import { EditorView, Decoration, DecorationSet } from '@tiptap/pm/view';
 import { TableMap } from '@tiptap/pm/tables';
 import { BreakCandidate, BreakDecision, LayoutConfig, LayoutSnapshot, LayoutDiagnostic, PaginationVisualMode } from './types';
+import { createTextProbe } from './text-probe';
 import { getVisualLines } from './measurement';
 import {
     evaluateLinearPolicies,
@@ -811,6 +812,7 @@ export class PaginationController {
         const diagnostics: LayoutDiagnostic[] = [];
         const visualLinesCache = new Map<HTMLElement, DOMRect[]>();
 
+        const probeText = createTextProbe(this.view);
         const manualBreaks: number[] = [];
         let docHasTables = false;
         this.view.state.doc.descendants((node, p) => {
@@ -1094,7 +1096,7 @@ export class PaginationController {
             let coordsPos = probePos;
             let coords: CoordsRectLike;
             try {
-                coords = this.view.coordsAtPos(probePos) as CoordsRectLike;
+                coords = probeText(probePos);
             } catch (e) {
                 if (nextManualPos !== Infinity && pos >= nextManualPos && pos < nextManualPos + manualNodeSize) {
                     const manualResult = emitPendingManualBreakInDegenerateRegion(probePos, true);

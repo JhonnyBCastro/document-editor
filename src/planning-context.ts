@@ -207,6 +207,7 @@ export class PlanningContext {
 
     public targetNeutralY: number;
     private _contextEpoch = 0;
+    private readonly installedPrefix: Float64Array;
 
     constructor(params: {
         installedStructural: readonly any[];
@@ -217,6 +218,13 @@ export class PlanningContext {
         initialTargetNeutralY: number;
     }) {
         this.installedStructural = params.installedStructural;
+        // The controller validates and sorts this immutable pass input first.
+        // Preserve addition order and poison only prefixes reaching overflow.
+        this.installedPrefix = new Float64Array(params.installedStructural.length + 1);
+        params.installedStructural.forEach((d, i) => {
+            const total = this.installedPrefix[i] + d.spec.effectiveDisplacement;
+            this.installedPrefix[i + 1] = Number.isFinite(total) ? total : Number.NaN;
+        });
         this.docSize = params.docSize;
         this.startY = params.startY;
         this.usableHeight = params.usableHeight;
@@ -235,20 +243,14 @@ export class PlanningContext {
 
     /** Deslocamento cumulativo das decorações atualmente instaladas no DOM antes de `atPos` (`d.from < atPos`). */
     public getInstalledDisplacementBefore(atPos: number): number {
-        const len = this.installedStructural.length;
-        if (len === 0) return 0;
-        let total = 0;
-        for (let i = 0; i < len; i++) {
-            const d = this.installedStructural[i];
-            if (d.from >= atPos) break;
-            const disp = d.spec.effectiveDisplacement;
-            const nextTotal = total + disp;
-            if (!Number.isFinite(nextTotal)) {
-                return Number.NaN;
-            }
-            total = nextTotal;
+        let lo = 0;
+        let hi = this.installedStructural.length;
+        while (lo < hi) {
+            const mid = lo + Math.floor((hi - lo) / 2);
+            if (this.installedStructural[mid].from >= atPos) hi = mid;
+            else lo = mid + 1;
         }
-        return total;
+        return this.installedPrefix[lo];
     }
 
     /** Deslocamento cumulativo planejado no passe atual para quebras aceitas até `atPos`. */
