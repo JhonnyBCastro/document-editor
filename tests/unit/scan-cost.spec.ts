@@ -38,6 +38,23 @@ describe('interior text probes', () => {
         expect(view.coordsAtPos).toHaveBeenCalledWith(12);
     });
 
+    it('disables the optional path for this pass if Range geometry is missing', () => {
+        const node = document.createTextNode('abcde');
+        document.body.append(node);
+        const view = { domAtPos: vi.fn(() => ({node, offset: 1})), coordsAtPos: vi.fn() };
+        const spy = vi.spyOn(document, 'createRange').mockReturnValue({} as Range);
+        try {
+            const probe = createTextProbe(view as unknown as EditorView);
+            probe(11);
+            probe(20);
+            expect(view.domAtPos).toHaveBeenCalledTimes(1);
+            expect(view.coordsAtPos).toHaveBeenCalledTimes(2);
+        } finally {
+            spy.mockRestore();
+            node.remove();
+        }
+    });
+
     it('reuses only the address, measures afresh, and delegates ambiguous positions', () => {
         const node = document.createTextNode('abcde');
         document.body.append(node);

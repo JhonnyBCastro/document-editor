@@ -14,6 +14,7 @@ export function createTextProbe(view: EditorView) {
     let value = '';
     let range: Range | undefined;
     let eligible = false;
+    let unavailable = false;
 
     function interior(pos: number) {
         if (!text || pos <= start || pos >= start + value.length ||
@@ -30,7 +31,13 @@ export function createTextProbe(view: EditorView) {
         }
         if (!eligible) return;
         const offset = pos - start;
-        range ??= text.ownerDocument.createRange();
+        if (!range) {
+            range = text.ownerDocument.createRange();
+            if (typeof range.getClientRects !== 'function') {
+                unavailable = true;
+                return;
+            }
+        }
         range.setEnd(text, offset + 1);
         range.setStart(text, offset);
         const rects = range.getClientRects();
@@ -42,11 +49,13 @@ export function createTextProbe(view: EditorView) {
     }
 
     return (pos: number) => {
+        if (unavailable) return view.coordsAtPos(pos);
         try {
             const hit = interior(pos);
             if (hit) return hit;
         } catch {
-            text = undefined;
+            // Avoid repeating an unsupported DOM operation at every stride.
+            unavailable = true;
         }
         return view.coordsAtPos(pos);
     };
