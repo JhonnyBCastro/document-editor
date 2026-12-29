@@ -15,6 +15,7 @@ import {
 } from './policies';
 import { createDecorationFromDecision, createIntraparSpacerElement } from './decorations';
 import { calculatePageProjections } from './projection';
+import { createTextProbe } from './text-probe';
 import {
     BlockedRegionRecord,
     BreakIncorporationSpec,
@@ -92,6 +93,124 @@ type CachedCellBorder = {
     bottomColor: string;
     leftColor: string;
 };
+
+interface TopLevelBlockInfo {
+    index: number;
+    start: number;
+    end: number;
+    isTable: boolean;
+    hasTable: boolean;
+    isTextblock: boolean;
+    isManualBreak: boolean;
+    isHeading: boolean;
+}
+
+interface DocStructureCache {
+    manualBreaks: number[];
+    docHasTables: boolean;
+    blocks: TopLevelBlockInfo[];
+}
+
+interface BreakCheckpoint {
+    decision: BreakDecision;
+    targetNeutralYRel: number; // relativo a startY (invariante a scroll)
+    resumePos: number;
+    dependencyEnd: number;
+    anchorBlockIdx: number;
+    anchorBlockStart: number;
+    anchorBlockTopRel: number;
+    anchorBlockBottomRel: number;
+}
+
+interface PrefixCacheState {
+    lastDoc: any;
+    docSize: number;
+    blockCount: number;
+    layoutSignature: string;
+    editorWidth: number;
+    fontSignature: string;
+    fontsStatus: string;
+    fontsCount: number;
+    dpr: number;
+    converged: boolean;
+    firstBlockTopRel: number;
+    firstBlockBottomRel: number;
+    lastBlockTopRel: number;
+    lastBlockBottomRel: number;
+    checkpoints: BreakCheckpoint[];
+    dirtyStartPos: number;
+    dirtyEndPos: number;
+}
+
+function findBlockIndexAtPos(blocks: readonly TopLevelBlockInfo[], pos: number): number {
+    const len = blocks.length;
+    if (len === 0) return -1;
+    let lo = 0;
+    let hi = len - 1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const b = blocks[mid];
+        if (pos < b.start) {
+            hi = mid - 1;
+        } else if (pos >= b.end) {
+            lo = mid + 1;
+        } else {
+            return mid;
+        }
+    }
+    return Math.min(lo, len - 1);
+}
+
+function areBreakAndDecorationEqual(b: BreakDecision, cur: any): boolean {
+    const curSpec = cur.spec;
+    if (
+        b.pos !== cur.from ||
+        b.effectiveDisplacement !== curSpec.effectiveDisplacement ||
+        b.origin !== curSpec.origin ||
+        b.renderer !== curSpec.renderer
+    ) {
+        return false;
+    }
+    const bReasons = b.reasons;
+    const curReasons = curSpec.reasons;
+    if (bReasons.length !== curReasons.length) return false;
+    for (let rIdx = 0; rIdx < bReasons.length; rIdx++) {
+        if (bReasons[rIdx] !== curReasons[rIdx]) return false;
+    }
+    return true;
+}
+
+function cloneBreakDecision(b: BreakDecision): BreakDecision {
+    return {
+        ...b,
+        reasons: [...b.reasons],
+    };
+}
+
+function areReasonsEqual(a: readonly string[], b: readonly string[]): boolean {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+    }
+    return true;
+}
+
+function findCheckpointByMappedPos(
+    checkpoints: readonly BreakCheckpoint[],
+    targetPos: number,
+    docDelta: number
+): number {
+    let lo = 0;
+    let hi = checkpoints.length - 1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const mapped = checkpoints[mid].decision.pos + docDelta;
+        if (mapped < targetPos) lo = mid + 1;
+        else if (mapped > targetPos) hi = mid - 1;
+        else return mid;
+    }
+    return -1;
+}
 
 /**
  * Passo de amostragem (em posições ProseMirror) do laço principal de performLayout.
@@ -287,6 +406,13 @@ export class PaginationController {
     private cellOriginalBorderCache = new WeakMap<HTMLElement, CachedCellBorder>();
     private prevFragmentedCellSignature: string = '';
     private readonly tabularCoordinator = new TabularCoordinator();
+    private docStructureCache = new WeakMap<object, DocStructureCache>();
+    private prefixCache: PrefixCacheState | null = null;
+    private lastPublishedLayoutSignature: string = '';
+    private externalStyleDrift: boolean = false;
+    private styleObserver: MutationObserver | null = null;
+    private yieldResumeTimeout: any = null;
+    private activeConvergencePassesExecuted: number = 0;
 
     constructor(view: EditorView, layout: LayoutConfig, onLayoutStable?: (snapshot: LayoutSnapshot) => void, manualBreakNodeName: string = 'pageBreak', visualMode: PaginationVisualMode = 'composed', decorationBridge?: PaginationDecorationBridge) {
         if (visualMode !== 'composed') {
@@ -298,6 +424,34 @@ export class PaginationController {
         this.onLayoutStable = onLayoutStable;
         this.manualBreakNodeName = manualBreakNodeName;
         this.decorationBridge = decorationBridge;
+
+        if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
+            this.styleObserver = new MutationObserver((muts) => {
+                for (let i = 0; i < muts.length; i++) {
+                    const m = muts[i];
+                    if (m.type === 'attributes' && m.target === this.view.dom) {
+                        this.externalStyleDrift = true;
+                        this.prefixCache = null;
+                        break;
+                    }
+                    if (document.head && (m.target === document.head || document.head.contains(m.target))) {
+                        this.externalStyleDrift = true;
+                        this.prefixCache = null;
+                        break;
+                    }
+                }
+            });
+            try {
+                if (this.view?.dom) {
+                    this.styleObserver.observe(this.view.dom, { attributes: true, attributeFilter: ['style'] });
+                }
+                if (document.head) {
+                    this.styleObserver.observe(document.head, { childList: true, subtree: true, characterData: true });
+                }
+            } catch {
+                // Ignora em ambientes sintéticos sem DOM completo
+            }
+        }
     }
 
     public getLayout(): LayoutConfig {
@@ -322,10 +476,28 @@ export class PaginationController {
 
     public setLayout(layout: LayoutConfig) {
         this.layout = layout;
+        this.prefixCache = null;
         if (this.isDestroyed) return;
+        this.cancelYieldedConvergenceCycle();
         this.publicationInvalidationsInAttempt = 0;
         this.publicationRecoveryExhausted = false;
         this.scheduleRender();
+    }
+
+    private cancelYieldedConvergenceCycle(): void {
+        if (this.yieldResumeTimeout) {
+            clearTimeout(this.yieldResumeTimeout);
+            this.yieldResumeTimeout = null;
+            if (this.inConvergenceCycle && !this.isDestroyed) {
+                this.setInternalConvergenceState(false, false, this.activeConvergencePassesExecuted);
+            }
+            this.inConvergenceCycle = false;
+            this.isFinalConvergencePass = false;
+            this.deferStableIfChanged = false;
+            this.currentCyclePasses = 0;
+            this.activeConvergencePassesExecuted = 0;
+            this.isCalculating = false;
+        }
     }
 
     /**
@@ -354,8 +526,17 @@ export class PaginationController {
         return this.getActiveDecorations();
     }
 
-    public notifyExternalDocumentChange() {
+    public notifyExternalDocumentChange(dirtyPos: number = 0, forceFullInvalidation: boolean = false) {
         if (this.isDestroyed) return;
+        this.cancelYieldedConvergenceCycle();
+        if (forceFullInvalidation) {
+            this.prefixCache = null;
+        } else if (this.prefixCache) {
+            if (dirtyPos < this.prefixCache.dirtyStartPos) {
+                this.prefixCache.dirtyStartPos = dirtyPos;
+            }
+            this.prefixCache.dirtyEndPos = Math.max(this.prefixCache.dirtyEndPos, dirtyPos);
+        }
         this.publicationInvalidationsInAttempt = 0;
         this.publicationRecoveryExhausted = false;
         this.scheduleRender();
@@ -363,6 +544,7 @@ export class PaginationController {
 
     public scheduleRender() {
         if (this.isDestroyed || this.publicationRecoveryExhausted) return;
+        this.cancelYieldedConvergenceCycle();
         if (this.renderTimeout) clearTimeout(this.renderTimeout);
         this.renderTimeout = setTimeout(() => {
             this.renderTimeout = null;
@@ -373,14 +555,118 @@ export class PaginationController {
 
     public destroy() {
         this.isDestroyed = true;
+        this.prefixCache = null;
         if (this.renderTimeout) {
             clearTimeout(this.renderTimeout);
             this.renderTimeout = null;
         }
+        if (this.yieldResumeTimeout) {
+            clearTimeout(this.yieldResumeTimeout);
+            this.yieldResumeTimeout = null;
+        }
+        if (this.styleObserver) {
+            this.styleObserver.disconnect();
+            this.styleObserver = null;
+        }
+        this.inConvergenceCycle = false;
+        this.isFinalConvergencePass = false;
+        this.deferStableIfChanged = false;
+        this.currentCyclePasses = 0;
+        this.activeConvergencePassesExecuted = 0;
+        this.isCalculating = false;
         this.pendingCyclePublishedChanges = false;
         this.publicationInvalidationsInAttempt = 0;
         this.publicationRecoveryExhausted = false;
         this.currentDecorations = DecorationSet.empty;
+    }
+
+    private getDocStructure(doc: any): DocStructureCache {
+        const cached = this.docStructureCache.get(doc);
+        if (cached) return cached;
+
+        const manualBreaks: number[] = [];
+        let docHasTables = false;
+        const blocks: TopLevelBlockInfo[] = [];
+        const manualName = this.manualBreakNodeName;
+        const manualIsInline = Boolean(doc.type?.schema?.nodes?.[manualName]?.isInline);
+
+        let offset = 0;
+        for (let i = 0; i < doc.childCount; i++) {
+            const child = doc.child(i);
+            const start = offset;
+            const end = offset + child.nodeSize;
+            const typeName = child.type.name;
+            const isManualBreak = typeName === manualName;
+            const isTable = typeName === 'table';
+            const isHeading = typeName === 'heading';
+            const isTextblock = Boolean(child.isTextblock);
+            let hasTable = isTable;
+
+            if (isManualBreak) {
+                manualBreaks.push(start);
+            } else if (isTable) {
+                docHasTables = true;
+                child.descendants((node: any, relPos: number) => {
+                    if (node.type.name === manualName) {
+                        manualBreaks.push(start + 1 + relPos);
+                    }
+                });
+            } else if (!isTextblock || manualIsInline) {
+                child.descendants((node: any, relPos: number) => {
+                    if (node.type.name === manualName) {
+                        manualBreaks.push(start + 1 + relPos);
+                    } else if (node.type.name === 'table') {
+                        docHasTables = true;
+                        hasTable = true;
+                    }
+                });
+            }
+            blocks.push({ index: i, start, end, isTable, hasTable, isTextblock, isManualBreak, isHeading });
+            offset = end;
+        }
+
+        const entry: DocStructureCache = { manualBreaks, docHasTables, blocks };
+        this.docStructureCache.set(doc, entry);
+        return entry;
+    }
+
+    private computeLayoutSignature(): string {
+        const p = this.layout.page;
+        const pol = this.layout.policies;
+        return `${p.width}|${p.height}|${p.marginTop}|${p.marginRight}|${p.marginBottom}|${p.marginLeft}|${p.pageGap}|${pol.keepWithNext ? 1 : 0}|${pol.widowOrphan ? 1 : 0}|${pol.minLinesBeforeBreak}|${pol.minLinesAfterBreak}|${pol.keepWithNextMinLines}|${this.manualBreakNodeName}`;
+    }
+
+    private computeFontSignature(editorEl: HTMLElement): string {
+        if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return '';
+        const cs = window.getComputedStyle(editorEl);
+        return `${cs.fontFamily}|${cs.fontSize}|${cs.lineHeight}|${cs.letterSpacing}|${cs.wordSpacing}|${cs.paddingLeft}|${cs.paddingRight}|${cs.paddingTop}|${cs.paddingBottom}`;
+    }
+
+    private measureTopLevelBlockRel(
+        blockStart: number,
+        blockEnd: number,
+        docSize: number,
+        startY: number,
+        ctx: PlanningContext
+    ): { topRel: number; bottomRel: number } | null {
+        const dom = this.view.nodeDOM(blockStart) as HTMLElement | null;
+        if (!dom || dom.nodeType !== 1 || !(dom.offsetHeight > 0)) return null;
+        const rect = dom.getBoundingClientRect();
+        if (
+            !Number.isFinite(rect.top) ||
+            !Number.isFinite(rect.bottom) ||
+            rect.bottom <= rect.top ||
+            isDegenerateZeroRect(rect)
+        ) {
+            return null;
+        }
+        const dispStart = ctx.getInstalledDisplacementBefore(Math.min(docSize, blockStart + 1));
+        const dispEnd = ctx.getInstalledDisplacementBefore(Math.min(docSize, blockEnd));
+        if (!Number.isFinite(dispStart) || !Number.isFinite(dispEnd)) return null;
+        return {
+            topRel: rect.top - dispStart - startY,
+            bottomRel: rect.bottom - dispEnd - startY,
+        };
     }
 
     private setInternalConvergenceState(converged: boolean, aborted: boolean, passes: number): void {
@@ -390,6 +676,63 @@ export class PaginationController {
             configurable: true,
             writable: true,
         });
+    }
+
+    private finalizeConvergenceCycle(converged: boolean, aborted: boolean, passesExecuted: number): void {
+        if (!this.isDestroyed) {
+            this.setInternalConvergenceState(converged, aborted, passesExecuted);
+        }
+        this.inConvergenceCycle = false;
+        this.isFinalConvergencePass = false;
+        this.deferStableIfChanged = false;
+        this.currentCyclePasses = 0;
+        this.activeConvergencePassesExecuted = 0;
+        this.isCalculating = false;
+    }
+
+    private executeConvergenceCycleFrom(startPassIdx: number, maxPasses: number, cycleStartMs: number): void {
+        let passesExecuted = this.activeConvergencePassesExecuted;
+        let converged = false;
+        let aborted = false;
+        try {
+            for (let pass = startPassIdx; pass < maxPasses; pass++) {
+                passesExecuted = pass + 1;
+                this.activeConvergencePassesExecuted = passesExecuted;
+                this.currentCyclePasses = passesExecuted;
+                this.lastPassOutcome = 'aborted';
+                this.isFinalConvergencePass = pass === maxPasses - 1;
+                this.deferStableIfChanged = !this.isFinalConvergencePass;
+                this.performLayout();
+                if (this.isDestroyed || this.lastPassOutcome === 'aborted') {
+                    aborted = true;
+                    break;
+                }
+                if (this.lastPassOutcome === 'unchanged') {
+                    converged = true;
+                    break;
+                }
+                // Cedência cooperativa condicionada entre passes mutantes para preservar responsividade de entrada
+                const curDocSize = this.view?.state?.doc?.content?.size ?? 0;
+                const elapsedMs = performance.now() - cycleStartMs;
+                if (pass + 1 < maxPasses && curDocSize > 20000 && elapsedMs >= 12) {
+                    this.yieldResumeTimeout = setTimeout(() => {
+                        this.yieldResumeTimeout = null;
+                        if (this.isDestroyed || !this.view || this.publicationRecoveryExhausted) {
+                            this.finalizeConvergenceCycle(false, true, this.activeConvergencePassesExecuted);
+                            return;
+                        }
+                        this.executeConvergenceCycleFrom(pass + 1, maxPasses, cycleStartMs);
+                    }, 0);
+                    return;
+                }
+            }
+        } catch (cycleError) {
+            aborted = true;
+            this.finalizeConvergenceCycle(false, true, passesExecuted);
+            console.error("Error in PaginationController:", cycleError);
+            return;
+        }
+        this.finalizeConvergenceCycle(converged, aborted, passesExecuted);
     }
 
     private renderVirtualPages() {
@@ -410,52 +753,9 @@ export class PaginationController {
                 this.isCalculating = false;
                 return;
             }
-            try {
-                // Em transição estrutural ou remoção de widgets obsoletos no DOM, múltiplos passes
-                // convergem o layout antes de emitir onLayoutStable / resolver whenLayoutStable.
-                const maxPasses = MAX_CONVERGENCE_PASSES;
-                this.inConvergenceCycle = true;
-                let passesExecuted = 0;
-                let converged = false;
-                let aborted = false;
-                try {
-                    for (let pass = 0; pass < maxPasses; pass++) {
-                        passesExecuted = pass + 1;
-                        this.currentCyclePasses = passesExecuted;
-                        this.lastPassOutcome = 'aborted';
-                        this.isFinalConvergencePass = pass === maxPasses - 1;
-                        this.deferStableIfChanged = !this.isFinalConvergencePass;
-                        this.performLayout();
-                        if (this.isDestroyed) {
-                            aborted = true;
-                            break;
-                        }
-                        if (this.lastPassOutcome === 'aborted') {
-                            aborted = true;
-                            break;
-                        }
-                        if (this.lastPassOutcome === 'unchanged') {
-                            converged = true;
-                            break;
-                        }
-                    }
-                } catch (cycleError) {
-                    aborted = true;
-                    throw cycleError;
-                } finally {
-                    if (!this.isDestroyed) {
-                        this.setInternalConvergenceState(converged, aborted, passesExecuted);
-                    }
-                    this.inConvergenceCycle = false;
-                    this.isFinalConvergencePass = false;
-                    this.deferStableIfChanged = false;
-                    this.currentCyclePasses = 0;
-                }
-            } catch (e) {
-                console.error("Error in PaginationController:", e);
-            } finally {
-                this.isCalculating = false;
-            }
+            this.inConvergenceCycle = true;
+            this.activeConvergencePassesExecuted = 0;
+            this.executeConvergenceCycleFrom(0, MAX_CONVERGENCE_PASSES, performance.now());
         });
     }
 
@@ -811,15 +1111,11 @@ export class PaginationController {
         const diagnostics: LayoutDiagnostic[] = [];
         const visualLinesCache = new Map<HTMLElement, DOMRect[]>();
 
-        const manualBreaks: number[] = [];
-        let docHasTables = false;
-        this.view.state.doc.descendants((node, p) => {
-            if (node.type.name === this.manualBreakNodeName) {
-                manualBreaks.push(p);
-            } else if (node.type.name === 'table') {
-                docHasTables = true;
-            }
-        });
+        const hasRealCssLayout = typeof editorEl.offsetHeight === 'number' && editorEl.offsetHeight > 0;
+        const docStruct = this.getDocStructure(initialDoc);
+        const manualBreaks = docStruct.manualBreaks;
+        const docHasTables = docStruct.docHasTables;
+        const blocks = docStruct.blocks;
         let nextManualIdx = 0;
 
         let pos = 0;
@@ -832,6 +1128,362 @@ export class PaginationController {
         let atPendingManual = false;
         const iterationBudget = this.getIterationBudget(docSize);
 
+        // ── Reaproveitamento verificado de prefixo e preparação de convergência de sufixo ──
+        const layoutSignature = hasRealCssLayout ? this.computeLayoutSignature() : '';
+        const fontSignature = hasRealCssLayout ? this.computeFontSignature(editorEl) : '';
+        const fontsStatus = typeof document !== 'undefined' && document.fonts ? document.fonts.status : 'unknown';
+        const fontsCount = typeof document !== 'undefined' && document.fonts ? document.fonts.size : 0;
+        const dpr = typeof window !== 'undefined' && typeof window.devicePixelRatio === 'number' ? window.devicePixelRatio : 1;
+        const newCheckpoints: BreakCheckpoint[] = [];
+        let canRecordCheckpoints = hasRealCssLayout && blocks.length > 0;
+        let maxProbedPosSinceLastBreak = 0;
+
+        let tailCache: PrefixCacheState | null = null;
+        let tailDocDelta = 0;
+        let tailBlockDelta = 0;
+        let safeTailStartPos = Infinity;
+
+        if (hasRealCssLayout && this.prefixCache && !this.externalStyleDrift && blocks.length > 0) {
+            const cache = this.prefixCache;
+            const envMatches =
+                cache.checkpoints.length > 0 &&
+                cache.layoutSignature === layoutSignature &&
+                Math.abs(cache.editorWidth - editorRect.width) <= 0.1 &&
+                cache.fontSignature === fontSignature &&
+                cache.fontsStatus === fontsStatus &&
+                cache.fontsCount === fontsCount &&
+                cache.dpr === dpr;
+
+            if (envMatches) {
+                let effectiveDirtyStart = cache.dirtyStartPos;
+                let effectiveDirtyEndNew = cache.dirtyEndPos;
+
+                if (initialDoc !== cache.lastDoc) {
+                    const diffStart = cache.lastDoc?.content?.findDiffStart?.(initialDoc.content);
+                    const diffEnd = cache.lastDoc?.content?.findDiffEnd?.(initialDoc.content);
+                    if (diffStart === null) {
+                        if (cache.dirtyStartPos === Infinity) {
+                            effectiveDirtyStart = Infinity;
+                            effectiveDirtyEndNew = -1;
+                        }
+                    } else if (typeof diffStart === 'number' && Number.isFinite(diffStart)) {
+                        effectiveDirtyStart = Math.min(effectiveDirtyStart, diffStart);
+                        const endFromDiff = diffEnd && typeof diffEnd.b === 'number' && Number.isFinite(diffEnd.b)
+                            ? diffEnd.b
+                            : docSize;
+                        effectiveDirtyEndNew = Math.max(effectiveDirtyEndNew, endFromDiff, effectiveDirtyStart);
+                    } else {
+                        effectiveDirtyStart = 0;
+                        effectiveDirtyEndNew = docSize;
+                    }
+                }
+
+                // Preparar convergência de sufixo (Tail Convergence) somente quando a base em cache estava convergida
+                if (cache.converged && effectiveDirtyEndNew < docSize) {
+                    tailCache = cache;
+                    tailDocDelta = docSize - cache.docSize;
+                    tailBlockDelta = blocks.length - cache.blockCount;
+                    if (effectiveDirtyEndNew < 0) {
+                        safeTailStartPos = -1;
+                    } else {
+                        const endBlkIdx = findBlockIndexAtPos(blocks, Math.min(docSize - 1, effectiveDirtyEndNew));
+                        if (endBlkIdx >= 0) {
+                            safeTailStartPos = blocks[endBlkIdx].end;
+                            if (blocks[endBlkIdx].isHeading && endBlkIdx + 1 < blocks.length) {
+                                safeTailStartPos = blocks[endBlkIdx + 1].end;
+                            }
+                        } else {
+                            safeTailStartPos = docSize;
+                        }
+                    }
+                }
+
+                if (effectiveDirtyStart > 0) {
+                    // Determinar fronteira segura (início do bloco editado; recua 1 bloco se precedido por heading)
+                    let safeBoundaryPos = docSize;
+                    if (effectiveDirtyStart < docSize) {
+                        const dirtyBlkIdx = findBlockIndexAtPos(blocks, effectiveDirtyStart);
+                        if (dirtyBlkIdx >= 0) {
+                            safeBoundaryPos = blocks[dirtyBlkIdx].start;
+                            if (dirtyBlkIdx > 0 && blocks[dirtyBlkIdx - 1].isHeading) {
+                                safeBoundaryPos = blocks[dirtyBlkIdx - 1].start;
+                            }
+                        } else {
+                            safeBoundaryPos = 0;
+                        }
+                    }
+
+                    // Maior k cujo dependencyEnd e resumePos precedem estritamente safeBoundaryPos
+                    let k = -1;
+                    const maxK = Math.min(cache.checkpoints.length, currentStructural.length) - 1;
+                    for (let i = 0; i <= maxK; i++) {
+                        const cp = cache.checkpoints[i];
+                        if (cp.dependencyEnd >= safeBoundaryPos || cp.resumePos >= safeBoundaryPos) {
+                            break;
+                        }
+                        if (!areBreakAndDecorationEqual(cp.decision, currentStructural[i])) {
+                            break;
+                        }
+                        k = i;
+                    }
+
+                    // Spot-check geométrico O(1): bloco 0, ponto médio e bloco âncora de k
+                    if (k >= 0) {
+                        const b0 = this.measureTopLevelBlockRel(blocks[0].start, blocks[0].end, docSize, startY, ctx);
+                        let geomOk = Boolean(
+                            b0 &&
+                            Math.abs(b0.topRel - cache.firstBlockTopRel) <= 0.1 &&
+                            Math.abs(b0.bottomRel - cache.firstBlockBottomRel) <= 0.1
+                        );
+                        if (geomOk) {
+                            const checkIndices = k >= 2 ? [k >> 1, k] : [k];
+                            for (let ci = 0; ci < checkIndices.length; ci++) {
+                                const cp = cache.checkpoints[checkIndices[ci]];
+                                const blk = blocks[cp.anchorBlockIdx];
+                                if (!blk || blk.start !== cp.anchorBlockStart) {
+                                    geomOk = false;
+                                    break;
+                                }
+                                const m = this.measureTopLevelBlockRel(blk.start, blk.end, docSize, startY, ctx);
+                                if (
+                                    !m ||
+                                    Math.abs(m.topRel - cp.anchorBlockTopRel) > 0.1 ||
+                                    Math.abs(m.bottomRel - cp.anchorBlockBottomRel) > 0.1
+                                ) {
+                                    geomOk = false;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (geomOk) {
+                            const reusedDecisions: BreakDecision[] = [];
+                            for (let i = 0; i <= k; i++) {
+                                const cp = cache.checkpoints[i];
+                                reusedDecisions.push(cloneBreakDecision(cp.decision));
+                                newCheckpoints.push(cp);
+                            }
+                            const lastCp = cache.checkpoints[k];
+                            ctx.seedPrefixBreaks(reusedDecisions, startY + lastCp.targetNeutralYRel);
+                            pos = Math.min(docSize, lastCp.resumePos);
+                            maxProbedPosSinceLastBreak = pos;
+                            while (nextManualIdx < manualBreaks.length) {
+                                const bPos = manualBreaks[nextManualIdx];
+                                const bNode = initialDoc.nodeAt(bPos);
+                                const bSize = bNode ? bNode.nodeSize : 2;
+                                if (pos > bPos + bSize - 1) {
+                                    nextManualIdx++;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const tryTailConvergence = (latest: BreakDecision, resumePos: number): boolean => {
+            if (!tailCache || !canRecordCheckpoints) return false;
+            if (latest.pos <= safeTailStartPos) return false;
+            if (
+                ctx.blockedRegions.length > 0 ||
+                ctx.refusedUnitContinuities.length > 0 ||
+                ctx.openRowEvaluations.length > 0 ||
+                ctx.intraparTableBreakMeta.size > 0 ||
+                ctx.intrarowTableMeta.size > 0 ||
+                inDegenerateRegion
+            ) {
+                return false;
+            }
+            const oldIdx = findCheckpointByMappedPos(tailCache.checkpoints, latest.pos, tailDocDelta);
+            if (oldIdx < 0 || oldIdx + 1 >= tailCache.checkpoints.length) return false;
+
+            const oldCp = tailCache.checkpoints[oldIdx];
+            if (
+                oldCp.decision.renderer !== latest.renderer ||
+                oldCp.decision.origin !== latest.origin ||
+                !areReasonsEqual(oldCp.decision.reasons, latest.reasons) ||
+                oldCp.resumePos + tailDocDelta !== resumePos
+            ) {
+                return false;
+            }
+
+            const newTargetRel = ctx.targetNeutralY - startY;
+            const dy = newTargetRel - oldCp.targetNeutralYRel;
+            if (!Number.isFinite(dy)) return false;
+
+            // Verificar que todas as quebras restantes do sufixo já estão exatamente instaladas em currentStructural
+            const firstSuffixMappedPos = tailCache.checkpoints[oldIdx + 1].decision.pos + tailDocDelta;
+            const structStartIdx = ctx.findFirstInstalledIndexAtOrAfter(firstSuffixMappedPos);
+            const remainingCount = tailCache.checkpoints.length - (oldIdx + 1);
+            if (structStartIdx + remainingCount !== currentStructural.length) {
+                return false;
+            }
+            for (let i = 0; i < remainingCount; i++) {
+                const cp = tailCache.checkpoints[oldIdx + 1 + i];
+                const cur = currentStructural[structStartIdx + i];
+                const mappedPos = cp.decision.pos + tailDocDelta;
+                if (
+                    cur.from !== mappedPos ||
+                    cur.spec.effectiveDisplacement !== cp.decision.effectiveDisplacement ||
+                    cur.spec.origin !== cp.decision.origin ||
+                    cur.spec.renderer !== cp.decision.renderer ||
+                    !areReasonsEqual(cur.spec.reasons, cp.decision.reasons)
+                ) {
+                    return false;
+                }
+            }
+
+            // Spot-check geométrico do sufixo (último checkpoint e último bloco do documento)
+            const lastOldCp = tailCache.checkpoints[tailCache.checkpoints.length - 1];
+            const mappedLastAnchorIdx = lastOldCp.anchorBlockIdx + tailBlockDelta;
+            const mappedLastAnchorBlk = blocks[mappedLastAnchorIdx];
+            if (!mappedLastAnchorBlk || mappedLastAnchorBlk.start !== lastOldCp.anchorBlockStart + tailDocDelta) {
+                return false;
+            }
+            const mAnchor = this.measureTopLevelBlockRel(mappedLastAnchorBlk.start, mappedLastAnchorBlk.end, docSize, startY, ctx);
+            if (
+                !mAnchor ||
+                Math.abs((mAnchor.topRel - lastOldCp.anchorBlockTopRel) - dy) > 0.1 ||
+                Math.abs((mAnchor.bottomRel - lastOldCp.anchorBlockBottomRel) - dy) > 0.1
+            ) {
+                return false;
+            }
+            const lastBlk = blocks[blocks.length - 1];
+            const mLast = this.measureTopLevelBlockRel(lastBlk.start, lastBlk.end, docSize, startY, ctx);
+            if (
+                !mLast ||
+                Math.abs((mLast.topRel - tailCache.lastBlockTopRel) - dy) > 0.1 ||
+                Math.abs((mLast.bottomRel - tailCache.lastBlockBottomRel) - dy) > 0.1
+            ) {
+                return false;
+            }
+
+            // Convergência de sufixo verificada: anexar todas as quebras restantes mapeadas
+            const suffixDecisions: BreakDecision[] = [];
+            for (let i = oldIdx + 1; i < tailCache.checkpoints.length; i++) {
+                const cp = tailCache.checkpoints[i];
+                const mappedDec: BreakDecision = {
+                    ...cp.decision,
+                    pos: cp.decision.pos + tailDocDelta,
+                    reasons: [...cp.decision.reasons],
+                };
+                suffixDecisions.push(mappedDec);
+                newCheckpoints.push({
+                    decision: cloneBreakDecision(mappedDec),
+                    targetNeutralYRel: cp.targetNeutralYRel + dy,
+                    resumePos: cp.resumePos + tailDocDelta,
+                    dependencyEnd: cp.dependencyEnd + tailDocDelta,
+                    anchorBlockIdx: cp.anchorBlockIdx + tailBlockDelta,
+                    anchorBlockStart: cp.anchorBlockStart + tailDocDelta,
+                    anchorBlockTopRel: cp.anchorBlockTopRel + dy,
+                    anchorBlockBottomRel: cp.anchorBlockBottomRel + dy,
+                });
+            }
+            ctx.appendSuffixBreaks(suffixDecisions, startY + lastOldCp.targetNeutralYRel + dy);
+            return true;
+        };
+
+        const recordCheckpointForLatestBreak = (resumePos: number, extraDepEnd: number): void => {
+            if (!canRecordCheckpoints) return;
+            if (
+                ctx.blockedRegions.length > 0 ||
+                ctx.refusedUnitContinuities.length > 0 ||
+                ctx.openRowEvaluations.length > 0 ||
+                ctx.intraparTableBreakMeta.size > 0 ||
+                ctx.intrarowTableMeta.size > 0 ||
+                inDegenerateRegion
+            ) {
+                canRecordCheckpoints = false;
+                return;
+            }
+            const latest = breaks[breaks.length - 1];
+            if (!latest) return;
+            const rawDepEnd = Math.max(maxProbedPosSinceLastBreak, extraDepEnd, latest.pos, resumePos);
+            const depBlkIdx = findBlockIndexAtPos(blocks, Math.min(Math.max(0, docSize - 1), rawDepEnd));
+            const dependencyEnd = depBlkIdx >= 0 ? Math.max(rawDepEnd, blocks[depBlkIdx].end) : rawDepEnd;
+
+            const anchorBlkIdx = findBlockIndexAtPos(blocks, Math.min(Math.max(0, docSize - 1), latest.pos));
+            if (anchorBlkIdx < 0) {
+                canRecordCheckpoints = false;
+                return;
+            }
+            const anchorBlk = blocks[anchorBlkIdx];
+            const m = this.measureTopLevelBlockRel(anchorBlk.start, anchorBlk.end, docSize, startY, ctx);
+            if (!m) {
+                canRecordCheckpoints = false;
+                return;
+            }
+            newCheckpoints.push({
+                decision: cloneBreakDecision(latest),
+                targetNeutralYRel: ctx.targetNeutralY - startY,
+                resumePos,
+                dependencyEnd,
+                anchorBlockIdx: anchorBlkIdx,
+                anchorBlockStart: anchorBlk.start,
+                anchorBlockTopRel: m.topRel,
+                anchorBlockBottomRel: m.bottomRel,
+            });
+            maxProbedPosSinceLastBreak = resumePos;
+        };
+
+        // ── Acelerador de varredura por blocos top-level (busca exponencial + binária sob CSS real) ──
+        const textProbe = createTextProbe(this.view);
+        let lastCheckedFrontierBlockIdx = -1;
+        let lastCheckedFrontierTarget = NaN;
+        let lastCheckedFrontierBreakPos = -1;
+        let lastNonOverflowPos = -1;
+        let lastNonOverflowTarget = NaN;
+        let lastNonOverflowBreakPos = -1;
+        let lastNonOverflowIter = -1;
+
+        const probeNeutralYFast = (p: number): number | null => {
+            try {
+                const c = textProbe(p) as CoordsRectLike;
+                if (typeof c?.top !== 'number' || !Number.isFinite(c.top) || isDegenerateZeroRect(c)) {
+                    return null;
+                }
+                const d = getCumulativeDisplacement(p);
+                const ny = c.top - d;
+                return Number.isFinite(ny) ? ny : null;
+            } catch (e: any) {
+                if (e instanceof PaginationCorruptedSpecError) {
+                    throw e;
+                }
+                return null;
+            }
+        };
+
+        const canSkipTopLevelBlock = (idx: number): { ok: boolean; topNeutral: number; bottomNeutral: number } => {
+            const blk = blocks[idx];
+            if (!blk || blk.isManualBreak) return { ok: false, topNeutral: 0, bottomNeutral: 0 };
+            if (nextManualPos !== Infinity && blk.end > nextManualPos) return { ok: false, topNeutral: 0, bottomNeutral: 0 };
+            if (blockedRegionEnd !== -1 && blk.end > blockedRegionStart && blk.start <= blockedRegionEnd) {
+                return { ok: false, topNeutral: 0, bottomNeutral: 0 };
+            }
+            const dispAtStart = ctx.getInstalledDisplacementBefore(Math.min(docSize, blk.start + 1));
+            const dispAtEnd = ctx.getInstalledDisplacementBefore(Math.min(docSize, blk.end));
+            if (!Number.isFinite(dispAtStart) || !Number.isFinite(dispAtEnd) || dispAtStart !== dispAtEnd) {
+                return { ok: false, topNeutral: 0, bottomNeutral: 0 };
+            }
+            const dom = this.view.nodeDOM(blk.start) as HTMLElement | null;
+            if (!dom || dom.nodeType !== 1 || !(dom.offsetHeight > 0)) {
+                return { ok: false, topNeutral: 0, bottomNeutral: 0 };
+            }
+            const rect = dom.getBoundingClientRect();
+            if (!Number.isFinite(rect.top) || !Number.isFinite(rect.bottom) || rect.bottom <= rect.top || isDegenerateZeroRect(rect)) {
+                return { ok: false, topNeutral: 0, bottomNeutral: 0 };
+            }
+            const topNeutral = rect.top - dispAtStart;
+            const bottomNeutral = rect.bottom - dispAtStart;
+            const margin = blk.isTable ? 2.0 : 0.5;
+            if (bottomNeutral <= ctx.targetNeutralY - margin) {
+                return { ok: true, topNeutral, bottomNeutral };
+            }
+            return { ok: false, topNeutral, bottomNeutral };
+        };
+
         const guardManualStep = (target: number): number => {
             if (nextManualPos !== Infinity && pos < nextManualPos && target >= nextManualPos) {
                 return Math.min(docSize, nextManualPos);
@@ -839,12 +1491,23 @@ export class PaginationController {
             return target;
         };
 
-        const advanceSafelyWithoutSkippingManual = (fromPos: number, stride = SCAN_STRIDE): number => {
+        const trailingBlockAllowsEndProbe =
+            hasRealCssLayout &&
+            docSize > 1 &&
+            blocks.length > 0 &&
+            !blocks[blocks.length - 1].hasTable &&
+            !blocks[blocks.length - 1].isManualBreak &&
+            blocks[blocks.length - 1].isTextblock;
+
+        const advanceSafelyWithoutSkippingManual = (fromPos: number, stride = SCAN_STRIDE, allowEndClamp = true): number => {
             const safeFrom = Math.max(pos, fromPos);
             if (nextManualPos !== Infinity && pos < nextManualPos && safeFrom >= nextManualPos) {
                 return Math.min(docSize, nextManualPos);
             }
-            const target = Math.min(docSize, Math.max(pos + 1, safeFrom + stride));
+            let target = Math.min(docSize, Math.max(pos + 1, safeFrom + stride));
+            if (allowEndClamp && trailingBlockAllowsEndProbe && pos < docSize - 1 && target >= docSize) {
+                target = docSize - 1;
+            }
             return guardManualStep(target);
         };
 
@@ -900,6 +1563,8 @@ export class PaginationController {
                 ctx.onBreakIncorporatedAfterRefusal(decision.pos, naturalSpaceLeft > 0);
                 pos = decision.pos;
                 nextManualIdx++;
+                lastNonOverflowPos = -1;
+                recordCheckpointForLatestBreak(pos, nextManualPos + manualNodeSize);
                 return 'emitted';
             }
             if (forceAdvanceOnStale) {
@@ -939,6 +1604,7 @@ export class PaginationController {
                 ctx.onBreakIncorporatedAfterRefusal(decision.pos, false);
                 pos = decision.pos;
                 nextManualIdx++;
+                lastNonOverflowPos = -1;
                 return 'emitted';
             }
             pos = Math.max(pos + 1, nextManualPos + manualNodeSize);
@@ -1090,7 +1756,166 @@ export class PaginationController {
                 continue;
             }
 
+            // Aceleração por busca exponencial + binária em blocos top-level (sob layout CSS real)
+            if (
+                hasRealCssLayout &&
+                !atPendingManual &&
+                ctx.refusedUnitContinuities.length === 0 &&
+                blocks.length > 0 &&
+                pos < docSize
+            ) {
+                const bIdx = findBlockIndexAtPos(blocks, pos);
+                const curLastBreakPos = ctx.getLastBreakPos();
+                if (
+                    bIdx >= 0 &&
+                    !(
+                        bIdx === lastCheckedFrontierBlockIdx &&
+                        lastCheckedFrontierTarget === ctx.targetNeutralY &&
+                        lastCheckedFrontierBreakPos === curLastBreakPos
+                    )
+                ) {
+                    const firstCheck = canSkipTopLevelBlock(bIdx);
+                    if (firstCheck.ok) {
+                        // Teto seguro do salto: nunca ultrapassar manualBreak ou próxima decoração estrutural instalada
+                        let maxBlkIdx = blocks.length - 1;
+                        if (nextManualPos !== Infinity) {
+                            const manualBlkIdx = findBlockIndexAtPos(blocks, Math.min(docSize - 1, nextManualPos));
+                            if (manualBlkIdx >= 0) {
+                                maxBlkIdx = Math.min(maxBlkIdx, manualBlkIdx - 1);
+                            }
+                        }
+                        const nextStructIdx = ctx.findFirstInstalledIndexAtOrAfter(blocks[bIdx].end);
+                        if (nextStructIdx < currentStructural.length) {
+                            const nextStructFrom = currentStructural[nextStructIdx].from;
+                            const structBlkIdx = findBlockIndexAtPos(blocks, Math.min(docSize - 1, nextStructFrom));
+                            if (structBlkIdx >= 0) {
+                                maxBlkIdx = Math.min(maxBlkIdx, structBlkIdx - 1);
+                            }
+                        }
+
+                        let lo = bIdx;
+                        let loTop = firstCheck.topNeutral;
+                        let hi = -1;
+                        if (maxBlkIdx > bIdx) {
+                            let step = 1;
+                            while (lo < maxBlkIdx) {
+                                const probeIdx = Math.min(maxBlkIdx, lo + step);
+                                const chk = canSkipTopLevelBlock(probeIdx);
+                                if (chk.ok && chk.topNeutral >= loTop - 0.5) {
+                                    lo = probeIdx;
+                                    loTop = chk.topNeutral;
+                                    step <<= 1;
+                                } else {
+                                    hi = probeIdx;
+                                    break;
+                                }
+                            }
+                            if (hi > lo + 1) {
+                                while (lo + 1 < hi) {
+                                    const mid = (lo + hi) >>> 1;
+                                    const chk = canSkipTopLevelBlock(mid);
+                                    if (chk.ok && chk.topNeutral >= loTop - 0.5) {
+                                        lo = mid;
+                                        loTop = chk.topNeutral;
+                                    } else {
+                                        hi = mid;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (blocks[lo].end > maxProbedPosSinceLastBreak) {
+                            maxProbedPosSinceLastBreak = blocks[lo].end;
+                        }
+                        lastNonOverflowPos = -1;
+                        const nextPos = guardManualStep(Math.min(docSize, Math.max(pos + 1, blocks[lo].end)));
+                        if (nextPos > pos) {
+                            pos = nextPos;
+                            continue;
+                        }
+                    } else {
+                        lastCheckedFrontierBlockIdx = bIdx;
+                        lastCheckedFrontierTarget = ctx.targetNeutralY;
+                        lastCheckedFrontierBreakPos = curLastBreakPos;
+
+                        // Busca binária intra-bloco (blocos sem tabelas nem regiões bloqueadas) sob layout CSS real
+                        const blk = blocks[bIdx];
+                        const intersectsBlocked =
+                            blockedRegionEnd !== -1 && blk && blk.end > blockedRegionStart && blk.start <= blockedRegionEnd;
+                        if (
+                            blk &&
+                            !blk.hasTable &&
+                            !blk.isManualBreak &&
+                            !intersectsBlocked &&
+                            (nextManualPos === Infinity || blk.end <= nextManualPos)
+                        ) {
+                            const loStart = Math.max(1, pos);
+                            let hiBound = blk.end - 1;
+                            const nextStructIdx = ctx.findFirstInstalledIndexAtOrAfter(loStart + 1);
+                            if (nextStructIdx < currentStructural.length) {
+                                const nextStructFrom = currentStructural[nextStructIdx].from;
+                                if (nextStructFrom < blk.end) {
+                                    hiBound = Math.min(hiBound, nextStructFrom - 1);
+                                }
+                            }
+                            if (hiBound - loStart > SCAN_STRIDE) {
+                                const nyLo = probeNeutralYFast(loStart);
+                                const nyHi = probeNeutralYFast(hiBound);
+                                if (nyLo !== null && nyHi !== null && nyLo <= ctx.targetNeutralY) {
+                                    if (nyHi <= ctx.targetNeutralY) {
+                                        if (hiBound > maxProbedPosSinceLastBreak) {
+                                            maxProbedPosSinceLastBreak = hiBound;
+                                        }
+                                        lastNonOverflowPos = hiBound;
+                                        lastNonOverflowTarget = ctx.targetNeutralY;
+                                        lastNonOverflowBreakPos = curLastBreakPos;
+                                        lastNonOverflowIter = failsafe;
+                                        const skipPos = guardManualStep(Math.min(docSize, hiBound + 1));
+                                        if (skipPos > pos) {
+                                            pos = skipPos;
+                                            continue;
+                                        }
+                                    } else {
+                                        let loP = loStart;
+                                        let hiP = hiBound;
+                                        let binComplete = true;
+                                        while (hiP - loP > 1) {
+                                            const midP = (loP + hiP) >>> 1;
+                                            const nyMid = probeNeutralYFast(midP);
+                                            if (nyMid === null) {
+                                                binComplete = false;
+                                                break;
+                                            }
+                                            if (nyMid <= ctx.targetNeutralY) loP = midP;
+                                            else hiP = midP;
+                                        }
+                                        if (binComplete) {
+                                            if (hiP > maxProbedPosSinceLastBreak) {
+                                                maxProbedPosSinceLastBreak = hiP;
+                                            }
+                                            lastNonOverflowPos = loP;
+                                            lastNonOverflowTarget = ctx.targetNeutralY;
+                                            lastNonOverflowBreakPos = curLastBreakPos;
+                                            lastNonOverflowIter = failsafe - 1;
+                                            pos = hiP;
+                                        } else if (loP > pos) {
+                                            if (loP > maxProbedPosSinceLastBreak) {
+                                                maxProbedPosSinceLastBreak = loP;
+                                            }
+                                            pos = loP;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             const probePos = Math.max(1, pos);
+            if (probePos > maxProbedPosSinceLastBreak) {
+                maxProbedPosSinceLastBreak = probePos;
+            }
             let coordsPos = probePos;
             let coords: CoordsRectLike;
             try {
@@ -1165,7 +1990,7 @@ export class PaginationController {
                 ? this.findTableClosingOverflowOnStep(
                       ctx,
                       Math.min(docSize, Math.max(pos, coordsPos)),
-                      advanceSafelyWithoutSkippingManual(pos, SCAN_STRIDE),
+                      advanceSafelyWithoutSkippingManual(pos, SCAN_STRIDE, false),
                       nextManualPos,
                       usableHeight,
                       getCumulativeDisplacement
@@ -1186,6 +2011,48 @@ export class PaginationController {
                     const scanMinFloor = ctx.getBlockedScanFloor(ctx.targetNeutralY, currentLastBreakPos);
                     let exactPos = coordsPos;
                     let exactNeutralY = neutralY;
+
+                    // Refinamento binário na janela imediatamente contígua [lastNonOverflowPos, coordsPos] sob CSS real
+                    const canBinaryRefineBackward =
+                        hasRealCssLayout &&
+                        lastNonOverflowIter === failsafe - 1 &&
+                        lastNonOverflowTarget === ctx.targetNeutralY &&
+                        lastNonOverflowBreakPos === currentLastBreakPos &&
+                        lastNonOverflowPos >= scanMinFloor &&
+                        lastNonOverflowPos < coordsPos &&
+                        (coordsPos - lastNonOverflowPos) > 2 &&
+                        (!docHasTables || (() => {
+                            const bLoIdx = findBlockIndexAtPos(blocks, lastNonOverflowPos);
+                            const bHiIdx = findBlockIndexAtPos(blocks, coordsPos);
+                            if (bLoIdx < 0 || bHiIdx < 0) return false;
+                            for (let bi = bLoIdx; bi <= bHiIdx; bi++) {
+                                if (blocks[bi].hasTable) return false;
+                            }
+                            return true;
+                        })());
+
+                    if (canBinaryRefineBackward) {
+                        let bLo = lastNonOverflowPos;
+                        let bHi = coordsPos;
+                        let binValid = true;
+                        while (bHi - bLo > 1) {
+                            const bMid = (bLo + bHi) >>> 1;
+                            const nyMid = probeNeutralYFast(bMid);
+                            if (nyMid === null) {
+                                binValid = false;
+                                break;
+                            }
+                            if (nyMid <= ctx.targetNeutralY) {
+                                bLo = bMid;
+                            } else {
+                                bHi = bMid;
+                            }
+                        }
+                        if (binValid) {
+                            exactPos = bHi;
+                        }
+                    }
+
                     while (exactPos > scanMinFloor) {
                         try {
                             const exactCoords = this.view.coordsAtPos(exactPos) as CoordsRectLike;
@@ -1893,9 +2760,12 @@ export class PaginationController {
                     (candidate.kind === 'linear' && ((candidate.lines && candidate.lines.length > 0) || isPostRefusalBlockStart)) ||
                     (isIntraparSplit && !isIntracellInterblock)
                 ) {
-                    const installedAtSamePos = currentStructural.find(
-                        d => d.from === decision.pos && d.spec?.renderer !== 'table-row-spacer'
-                    );
+                    const structLookupIdx = ctx.findFirstInstalledIndexAtOrAfter(decision.pos);
+                    const structCand = structLookupIdx < currentStructural.length ? currentStructural[structLookupIdx] : undefined;
+                    const installedAtSamePos =
+                        structCand && structCand.from === decision.pos && structCand.spec?.renderer !== 'table-row-spacer'
+                            ? structCand
+                            : undefined;
                     if (installedAtSamePos) {
                         installedBlockDisp = installedAtSamePos.spec.effectiveDisplacement;
                     }
@@ -2029,9 +2899,31 @@ export class PaginationController {
                 pos = (nextManualPos !== Infinity && decision.pos === nextManualPos)
                     ? Math.min(docSize, nextManualPos)
                     : guardManualStep(decision.pos + 1);
+                const candidateDepEnd =
+                    candidate.kind === 'linear'
+                        ? Math.max(candidate.blockEnd ?? decision.pos, resolvedExactPos, coordsPos)
+                        : Math.max(
+                              candidate.tablePos !== undefined && candidate.tableNode
+                                  ? candidate.tablePos + candidate.tableNode.nodeSize
+                                  : decision.pos,
+                              resolvedExactPos,
+                              coordsPos
+                          );
+                recordCheckpointForLatestBreak(pos, candidateDepEnd);
+                lastNonOverflowPos = -1;
+                if (tryTailConvergence(decision, pos)) {
+                    pos = docSize;
+                    break;
+                }
                 continue;
             }
 
+            if (neutralY <= ctx.targetNeutralY) {
+                lastNonOverflowPos = coordsPos;
+                lastNonOverflowTarget = ctx.targetNeutralY;
+                lastNonOverflowBreakPos = ctx.getLastBreakPos();
+                lastNonOverflowIter = failsafe;
+            }
             pos = advanceSafelyWithoutSkippingManual(pos, SCAN_STRIDE);
         }
 
@@ -2067,34 +2959,12 @@ export class PaginationController {
         }
 
         // Comparação canônica estável e ordenada por posição
-        let changed = breaks.length !== currentStructural.length;
-        if (!changed) {
-            for (let i = 0; i < breaks.length; i++) {
-                const b = breaks[i];
-                const cur = currentStructural[i];
-                const curSpec = cur.spec;
-
-                if (b.pos !== cur.from ||
-                    b.effectiveDisplacement !== curSpec.effectiveDisplacement ||
-                    b.origin !== curSpec.origin ||
-                    b.renderer !== curSpec.renderer) {
-                    changed = true; break;
-                }
-
-                // B-R1: Sem fallback `reasons || []`. Coleções previamente validadas por comprimento e valor ordenado
-                const bReasons = b.reasons;
-                const curReasons = curSpec.reasons;
-                if (bReasons.length !== curReasons.length) {
-                    changed = true; break;
-                }
-                for (let rIdx = 0; rIdx < bReasons.length; rIdx++) {
-                    if (bReasons[rIdx] !== curReasons[rIdx]) {
-                        changed = true; break;
-                    }
-                }
-                if (changed) break;
-            }
+        let commonPrefix = 0;
+        const minCompareLen = Math.min(breaks.length, currentStructural.length);
+        while (commonPrefix < minCompareLen && areBreakAndDecorationEqual(breaks[commonPrefix], currentStructural[commonPrefix])) {
+            commonPrefix++;
         }
+        let changed = commonPrefix !== breaks.length || breaks.length !== currentStructural.length;
 
         ctx.assertMetadataCoherence();
 
@@ -2118,31 +2988,129 @@ export class PaginationController {
         const combinedFrameSignature = (cellFrameSignature || rowFrameSignature)
             ? `${cellFrameSignature}||${rowFrameSignature}`
             : '';
+        const hadPrevFragmentedSignature = this.prevFragmentedCellSignature !== '';
         if (combinedFrameSignature !== this.prevFragmentedCellSignature) {
             changed = true;
         }
 
+        const firstDiffPos = changed
+            ? Math.min(
+                  commonPrefix < currentStructural.length ? currentStructural[commonPrefix].from : Infinity,
+                  commonPrefix < breaks.length ? breaks[commonPrefix].pos : Infinity
+              )
+            : Infinity;
+
+        let lastDiffPos = -1;
+        if (changed) {
+            let bTail = breaks.length - 1;
+            let sTail = currentStructural.length - 1;
+            while (bTail >= commonPrefix && sTail >= commonPrefix && areBreakAndDecorationEqual(breaks[bTail], currentStructural[sTail])) {
+                bTail--;
+                sTail--;
+            }
+            const lastBreakDiff = bTail >= commonPrefix ? breaks[bTail].pos : -1;
+            const lastStructDiff = sTail >= commonPrefix ? currentStructural[sTail].from : -1;
+            lastDiffPos = Math.max(lastBreakDiff, lastStructDiff, Number.isFinite(firstDiffPos) ? firstDiffPos : -1);
+        }
+
+        // Medir âncoras de cache (b0 e bLast) ANTES de qualquer publicação DOM para consistência estrita com ctx/startY
+        const canSavePrefixCache =
+            hasRealCssLayout &&
+            canRecordCheckpoints &&
+            pos >= docSize &&
+            newCheckpoints.length === breaks.length &&
+            newCheckpoints.length > 0 &&
+            blocks.length > 0 &&
+            diagnostics.length === 0 &&
+            ctx.blockedRegions.length === 0 &&
+            ctx.refusedUnitContinuities.length === 0 &&
+            ctx.openRowEvaluations.length === 0 &&
+            ctx.intraparTableBreakMeta.size === 0 &&
+            ctx.intrarowTableMeta.size === 0;
+
+        const prePublishB0 = canSavePrefixCache
+            ? this.measureTopLevelBlockRel(blocks[0].start, blocks[0].end, docSize, startY, ctx)
+            : null;
+        const prePublishBLast = canSavePrefixCache && prePublishB0
+            ? this.measureTopLevelBlockRel(blocks[blocks.length - 1].start, blocks[blocks.length - 1].end, docSize, startY, ctx)
+            : null;
+
         if (changed) {
             this.prevFragmentedCellSignature = combinedFrameSignature;
-            const decos = [
-                ...breaks.flatMap(b => createDecorationFromDecision(b, this.layout, totalGapSize, this.view.state.doc, this.visualMode)),
-                ...cellVisualDecos,
-                ...rowVisualDecos,
-            ];
-            const newSet = DecorationSet.create(this.view.state.doc, decos);
-            let publicationResult: PaginationPublicationResult | void;
+            let newSet: DecorationSet;
+            const canIncrementalDecoUpdate =
+                commonPrefix > 0 &&
+                layoutSignature !== '' &&
+                layoutSignature === this.lastPublishedLayoutSignature &&
+                cellVisualDecos.length === 0 &&
+                rowVisualDecos.length === 0 &&
+                !hadPrevFragmentedSignature &&
+                combinedFrameSignature === '';
+
+            let usedIncremental = false;
+            if (canIncrementalDecoUpdate) {
+                const lastKeptBreak = breaks[commonPrefix - 1];
+                const lastKeptMaxFrom =
+                    lastKeptBreak.renderer === 'table-row-spacer'
+                        ? lastKeptBreak.pos + 2
+                        : lastKeptBreak.pos;
+                if (lastKeptMaxFrom < firstDiffPos) {
+                    const allInstalled = initialInstalledSet.find();
+                    // Garantir correspondência 1:1 das decorações não-estruturais no prefixo (< firstDiffPos)
+                    const expectedAuxPositions = new Set<number>();
+                    for (let i = 0; i < commonPrefix; i++) {
+                        if (breaks[i].renderer === 'table-row-spacer') {
+                            expectedAuxPositions.add(breaks[i].pos + 2);
+                        }
+                    }
+                    let prefixNonStructuralClean = true;
+                    let matchedAuxCount = 0;
+                    const toRemove: Decoration[] = [];
+                    for (let i = 0; i < allInstalled.length; i++) {
+                        const d = allInstalled[i];
+                        if (d.from >= firstDiffPos) {
+                            toRemove.push(d);
+                        } else if (!d.spec || d.spec.structural !== true) {
+                            if (expectedAuxPositions.has(d.from)) {
+                                matchedAuxCount++;
+                            } else {
+                                prefixNonStructuralClean = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (prefixNonStructuralClean && matchedAuxCount === expectedAuxPositions.size) {
+                        const toAdd = breaks
+                            .slice(commonPrefix)
+                            .flatMap(b => createDecorationFromDecision(b, this.layout, totalGapSize, this.view.state.doc, this.visualMode));
+                        newSet = initialInstalledSet.remove(toRemove).add(this.view.state.doc, toAdd);
+                        usedIncremental = true;
+                    }
+                }
+            }
+            if (!usedIncremental) {
+                const decos = [
+                    ...breaks.flatMap(b => createDecorationFromDecision(b, this.layout, totalGapSize, this.view.state.doc, this.visualMode)),
+                    ...cellVisualDecos,
+                    ...rowVisualDecos,
+                ];
+                newSet = DecorationSet.create(this.view.state.doc, decos);
+            }
+            let publicationResult: PaginationPublicationResult | void = undefined;
             if (this.decorationBridge) {
-                publicationResult = this.decorationBridge.publish(this.view, newSet, this.view.state.doc);
+                publicationResult = this.decorationBridge.publish(this.view, newSet!, this.view.state.doc);
             } else {
-                this.currentDecorations = newSet;
+                this.currentDecorations = newSet!;
                 this.view.dispatch(this.view.state.tr.setMeta('pagination', true));
             }
             if (this.isDestroyed) {
                 throw new Error('PaginationController: controller was destroyed during layout publication.');
             }
             this.pendingCyclePublishedChanges = true;
+            this.lastPublishedLayoutSignature = layoutSignature;
 
             if (publicationResult && publicationResult.status === 'invalidated_by_doc_change') {
+                this.prefixCache = null;
                 this.publicationInvalidationsInAttempt += 1;
                 this.lastPassOutcome = 'aborted';
                 if (this.publicationInvalidationsInAttempt < MAX_CONVERGENCE_PASSES) {
@@ -2155,6 +3123,32 @@ export class PaginationController {
                 }
                 return;
             }
+        }
+
+        // Atualizar cache de prefixo/sufixo somente em passes íntegros (sem anomalias, bloqueios ou recusas)
+        this.externalStyleDrift = false;
+        if (canSavePrefixCache && prePublishB0 && prePublishBLast) {
+            this.prefixCache = {
+                lastDoc: initialDoc,
+                docSize,
+                blockCount: blocks.length,
+                layoutSignature,
+                editorWidth: editorRect.width,
+                fontSignature,
+                fontsStatus,
+                fontsCount,
+                dpr,
+                converged: !changed,
+                firstBlockTopRel: prePublishB0.topRel,
+                firstBlockBottomRel: prePublishB0.bottomRel,
+                lastBlockTopRel: prePublishBLast.topRel,
+                lastBlockBottomRel: prePublishBLast.bottomRel,
+                checkpoints: newCheckpoints,
+                dirtyStartPos: changed ? firstDiffPos : Infinity,
+                dirtyEndPos: changed ? lastDiffPos : -1,
+            };
+        } else {
+            this.prefixCache = null;
         }
 
         if (this.isDestroyed) {
