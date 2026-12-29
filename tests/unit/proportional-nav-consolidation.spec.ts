@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { Editor } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
+import { TextSelection } from '@tiptap/pm/state';
 import { DecorationSet } from '@tiptap/pm/view';
 import { PlanningContext } from '../../src/planning-context';
 import { PaginationExtension, PaginationPluginKey } from '../../src/extension';
@@ -264,6 +265,36 @@ describe('Candidata consolidada — trabalho proporcional, textProbe, cedência 
             void waiter;
         });
 
+        it('preserva lastDirtyPos ao longo de transação apenas de seleção e cancela rAF pendente atomicamente', () => {
+            editor = new Editor({
+                element: container,
+                extensions: [
+                    StarterKit,
+                    PaginationExtension.configure({ visualMode: 'composed' }),
+                ],
+                content: '<p>Primeiro paragrafo.</p><p>Segundo paragrafo de teste.</p>',
+            });
+
+            const controller = (editor.storage as any).pagination.controller as PaginationController;
+            const secondStart = editor.state.doc.child(0).nodeSize + 1;
+            editor.view.dispatch(editor.state.tr.insertText('A', secondStart));
+            const dirtyAfterEdit = PaginationPluginKey.getState(editor.state)?.lastDirtyPos;
+            expect(dirtyAfterEdit).toBe(secondStart);
+
+            // Transação apenas de seleção não deve apagar lastDirtyPos antes de replaceDecorations
+            editor.view.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, 2)));
+            expect(PaginationPluginKey.getState(editor.state)?.lastDirtyPos).toBe(secondStart);
+
+            // Cancelamento atômico de pendingRafId + token de ciclo
+            const prevToken = (controller as any).activeCycleToken;
+            (controller as any).isCalculating = true;
+            (controller as any).pendingRafId = 999999;
+            controller.notifyExternalDocumentChange(secondStart, false);
+            expect((controller as any).pendingRafId).toBeNull();
+            expect((controller as any).isCalculating).toBe(false);
+            expect((controller as any).activeCycleToken).toBeGreaterThan(prevToken);
+        });
+
         it('publish() da bridge sincroniza domObserver sem alterar doc quando focado e com seleção pendente', () => {
             editor = new Editor({
                 element: container,
@@ -316,8 +347,12 @@ describe('Candidata consolidada — trabalho proporcional, textProbe, cedência 
         let calls = 0;
         let disposed = 0;
         let pres: ReturnType<typeof createDocumentPresentation> | null = null;
+        let sheetsAtFirstCallback = -1;
         pres = createDocumentPresentation(host, {
             renderHeader: (ctx) => {
+                if (calls === 0) {
+                    sheetsAtFirstCallback = host.querySelectorAll('.document-presentation-sheet').length;
+                }
                 calls++;
                 if (ctx.pageIndex === 0) {
                     pres!.destroy();
@@ -345,6 +380,7 @@ describe('Candidata consolidada — trabalho proporcional, textProbe, cedência 
             diagnostics: [],
         };
         pres.render(snap);
+        expect(sheetsAtFirstCallback).toBe(2);
         expect(calls).toBe(1);
         expect(disposed).toBe(1);
         host.remove();

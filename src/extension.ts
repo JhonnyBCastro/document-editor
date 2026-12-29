@@ -132,8 +132,6 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                         if (tr.docChanged) {
                             const trDirty = computeTransactionMinDirtyPos(tr);
                             lastDirtyPos = lastDirtyPos === null ? trDirty : Math.min(lastDirtyPos, trDirty);
-                        } else {
-                            lastDirtyPos = null;
                         }
                         if (
                             activePublishAttempt &&

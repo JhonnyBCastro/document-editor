@@ -412,6 +412,9 @@ export class PaginationController {
     private externalStyleDrift: boolean = false;
     private styleObserver: MutationObserver | null = null;
     private yieldResumeTimeout: any = null;
+    private pendingRafId: number | null = null;
+    private awaitingFontsReady: boolean = false;
+    private activeCycleToken: number = 0;
     private activeConvergencePassesExecuted: number = 0;
 
     constructor(view: EditorView, layout: LayoutConfig, onLayoutStable?: (snapshot: LayoutSnapshot) => void, manualBreakNodeName: string = 'pageBreak', visualMode: PaginationVisualMode = 'composed', decorationBridge?: PaginationDecorationBridge) {
@@ -485,9 +488,18 @@ export class PaginationController {
     }
 
     private cancelYieldedConvergenceCycle(): void {
+        const hadPendingCycle = Boolean(this.yieldResumeTimeout || this.pendingRafId !== null || this.awaitingFontsReady);
+        if (this.pendingRafId !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(this.pendingRafId);
+        }
+        this.pendingRafId = null;
+        this.awaitingFontsReady = false;
         if (this.yieldResumeTimeout) {
             clearTimeout(this.yieldResumeTimeout);
             this.yieldResumeTimeout = null;
+        }
+        if (hadPendingCycle) {
+            this.activeCycleToken++;
             if (this.inConvergenceCycle && !this.isDestroyed) {
                 this.setInternalConvergenceState(false, false, this.activeConvergencePassesExecuted);
             }
@@ -556,6 +568,12 @@ export class PaginationController {
     public destroy() {
         this.isDestroyed = true;
         this.prefixCache = null;
+        this.activeCycleToken++;
+        this.awaitingFontsReady = false;
+        if (this.pendingRafId !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(this.pendingRafId);
+        }
+        this.pendingRafId = null;
         if (this.renderTimeout) {
             clearTimeout(this.renderTimeout);
             this.renderTimeout = null;
@@ -690,12 +708,16 @@ export class PaginationController {
         this.isCalculating = false;
     }
 
-    private executeConvergenceCycleFrom(startPassIdx: number, maxPasses: number, cycleStartMs: number): void {
+    private executeConvergenceCycleFrom(startPassIdx: number, maxPasses: number, cycleStartMs: number, cycleToken: number = this.activeCycleToken): void {
         let passesExecuted = this.activeConvergencePassesExecuted;
         let converged = false;
         let aborted = false;
         try {
             for (let pass = startPassIdx; pass < maxPasses; pass++) {
+                if (this.isDestroyed || cycleToken !== this.activeCycleToken) {
+                    aborted = true;
+                    break;
+                }
                 passesExecuted = pass + 1;
                 this.activeConvergencePassesExecuted = passesExecuted;
                 this.currentCyclePasses = passesExecuted;
@@ -703,7 +725,7 @@ export class PaginationController {
                 this.isFinalConvergencePass = pass === maxPasses - 1;
                 this.deferStableIfChanged = !this.isFinalConvergencePass;
                 this.performLayout();
-                if (this.isDestroyed || this.lastPassOutcome === 'aborted') {
+                if (this.isDestroyed || cycleToken !== this.activeCycleToken || this.lastPassOutcome === 'aborted') {
                     aborted = true;
                     break;
                 }
@@ -717,11 +739,13 @@ export class PaginationController {
                 if (pass + 1 < maxPasses && curDocSize > 20000 && elapsedMs >= 12) {
                     this.yieldResumeTimeout = setTimeout(() => {
                         this.yieldResumeTimeout = null;
-                        if (this.isDestroyed || !this.view || this.publicationRecoveryExhausted) {
-                            this.finalizeConvergenceCycle(false, true, this.activeConvergencePassesExecuted);
+                        if (this.isDestroyed || !this.view || this.publicationRecoveryExhausted || cycleToken !== this.activeCycleToken) {
+                            if (cycleToken === this.activeCycleToken) {
+                                this.finalizeConvergenceCycle(false, true, this.activeConvergencePassesExecuted);
+                            }
                             return;
                         }
-                        this.executeConvergenceCycleFrom(pass + 1, maxPasses, cycleStartMs);
+                        this.executeConvergenceCycleFrom(pass + 1, maxPasses, cycleStartMs, cycleToken);
                     }, 0);
                     return;
                 }
@@ -732,30 +756,38 @@ export class PaginationController {
             console.error("Error in PaginationController:", cycleError);
             return;
         }
-        this.finalizeConvergenceCycle(converged, aborted, passesExecuted);
+        if (cycleToken === this.activeCycleToken) {
+            this.finalizeConvergenceCycle(converged, aborted, passesExecuted);
+        }
     }
 
     private renderVirtualPages() {
         if (this.isDestroyed || !this.view || this.isCalculating || this.publicationRecoveryExhausted) return;
         this.isCalculating = true;
+        const cycleToken = this.activeCycleToken;
 
         if (document.fonts && document.fonts.status === 'loading') {
+            this.awaitingFontsReady = true;
             document.fonts.ready.then(() => {
-                if (this.isDestroyed || this.publicationRecoveryExhausted) return;
+                if (this.isDestroyed || this.publicationRecoveryExhausted || cycleToken !== this.activeCycleToken) return;
+                this.awaitingFontsReady = false;
                 this.isCalculating = false;
                 this.scheduleRender();
             });
             return;
         }
 
-        requestAnimationFrame(() => {
-            if (this.isDestroyed || this.publicationRecoveryExhausted) {
-                this.isCalculating = false;
+        this.pendingRafId = requestAnimationFrame(() => {
+            this.pendingRafId = null;
+            if (this.isDestroyed || this.publicationRecoveryExhausted || cycleToken !== this.activeCycleToken) {
+                if (cycleToken === this.activeCycleToken) {
+                    this.isCalculating = false;
+                }
                 return;
             }
             this.inConvergenceCycle = true;
             this.activeConvergencePassesExecuted = 0;
-            this.executeConvergenceCycleFrom(0, MAX_CONVERGENCE_PASSES, performance.now());
+            this.executeConvergenceCycleFrom(0, MAX_CONVERGENCE_PASSES, performance.now(), cycleToken);
         });
     }
 
@@ -1143,7 +1175,9 @@ export class PaginationController {
         let tailBlockDelta = 0;
         let safeTailStartPos = Infinity;
 
-        if (hasRealCssLayout && this.prefixCache && !this.externalStyleDrift && blocks.length > 0) {
+        const hadExternalStyleDrift = this.externalStyleDrift;
+        this.externalStyleDrift = false;
+        if (hasRealCssLayout && this.prefixCache && !hadExternalStyleDrift && blocks.length > 0) {
             const cache = this.prefixCache;
             const envMatches =
                 cache.checkpoints.length > 0 &&
@@ -3000,10 +3034,10 @@ export class PaginationController {
               )
             : Infinity;
 
+        let bTail = breaks.length - 1;
+        let sTail = currentStructural.length - 1;
         let lastDiffPos = -1;
         if (changed) {
-            let bTail = breaks.length - 1;
-            let sTail = currentStructural.length - 1;
             while (bTail >= commonPrefix && sTail >= commonPrefix && areBreakAndDecorationEqual(breaks[bTail], currentStructural[sTail])) {
                 bTail--;
                 sTail--;
@@ -3012,6 +3046,7 @@ export class PaginationController {
             const lastStructDiff = sTail >= commonPrefix ? currentStructural[sTail].from : -1;
             lastDiffPos = Math.max(lastBreakDiff, lastStructDiff, Number.isFinite(firstDiffPos) ? firstDiffPos : -1);
         }
+        const commonSuffix = changed ? (breaks.length - 1 - bTail) : 0;
 
         // Medir âncoras de cache (b0 e bLast) ANTES de qualquer publicação DOM para consistência estrita com ctx/startY
         const canSavePrefixCache =
@@ -3039,7 +3074,7 @@ export class PaginationController {
             this.prevFragmentedCellSignature = combinedFrameSignature;
             let newSet: DecorationSet;
             const canIncrementalDecoUpdate =
-                commonPrefix > 0 &&
+                (commonPrefix > 0 || commonSuffix > 0) &&
                 layoutSignature !== '' &&
                 layoutSignature === this.lastPublishedLayoutSignature &&
                 cellVisualDecos.length === 0 &&
@@ -3049,39 +3084,76 @@ export class PaginationController {
 
             let usedIncremental = false;
             if (canIncrementalDecoUpdate) {
-                const lastKeptBreak = breaks[commonPrefix - 1];
-                const lastKeptMaxFrom =
-                    lastKeptBreak.renderer === 'table-row-spacer'
-                        ? lastKeptBreak.pos + 2
-                        : lastKeptBreak.pos;
-                if (lastKeptMaxFrom < firstDiffPos) {
+                const lastKeptPrefixMaxFrom = commonPrefix > 0
+                    ? (breaks[commonPrefix - 1].renderer === 'table-row-spacer'
+                          ? breaks[commonPrefix - 1].pos + 2
+                          : breaks[commonPrefix - 1].pos)
+                    : -1;
+                const firstKeptSuffixFrom = commonSuffix > 0 ? currentStructural[sTail + 1].from : Infinity;
+                const lastChangedBreakMax = bTail >= commonPrefix
+                    ? (breaks[bTail].renderer === 'table-row-spacer' ? breaks[bTail].pos + 2 : breaks[bTail].pos)
+                    : -1;
+                const lastChangedStructMax = sTail >= commonPrefix
+                    ? (currentStructural[sTail].spec?.renderer === 'table-row-spacer'
+                          ? currentStructural[sTail].from + 2
+                          : currentStructural[sTail].from)
+                    : -1;
+                const changedMaxFrom = Math.max(lastChangedBreakMax, lastChangedStructMax);
+
+                let suffixSizesValid = true;
+                if (commonSuffix > 0) {
+                    for (let i = 0; i < commonSuffix; i++) {
+                        const br = breaks[bTail + 1 + i];
+                        if (br.renderer === 'table-row-spacer') {
+                            const st = currentStructural[sTail + 1 + i];
+                            const trNode = this.view.state.doc.nodeAt(br.pos);
+                            const trSize = trNode ? trNode.nodeSize : 0;
+                            if (st.to - st.from !== trSize) {
+                                suffixSizesValid = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (
+                    suffixSizesValid &&
+                    lastKeptPrefixMaxFrom < firstDiffPos &&
+                    changedMaxFrom < firstKeptSuffixFrom &&
+                    firstDiffPos <= firstKeptSuffixFrom
+                ) {
                     const allInstalled = initialInstalledSet.find();
-                    // Garantir correspondência 1:1 das decorações não-estruturais no prefixo (< firstDiffPos)
+                    // Garantir correspondência 1:1 das decorações não-estruturais no prefixo e no sufixo preservados
                     const expectedAuxPositions = new Set<number>();
                     for (let i = 0; i < commonPrefix; i++) {
                         if (breaks[i].renderer === 'table-row-spacer') {
                             expectedAuxPositions.add(breaks[i].pos + 2);
                         }
                     }
-                    let prefixNonStructuralClean = true;
+                    for (let i = bTail + 1; i < breaks.length; i++) {
+                        if (breaks[i].renderer === 'table-row-spacer') {
+                            expectedAuxPositions.add(breaks[i].pos + 2);
+                        }
+                    }
+                    let preservedNonStructuralClean = true;
                     let matchedAuxCount = 0;
                     const toRemove: Decoration[] = [];
                     for (let i = 0; i < allInstalled.length; i++) {
                         const d = allInstalled[i];
-                        if (d.from >= firstDiffPos) {
+                        if (d.from >= firstDiffPos && d.from < firstKeptSuffixFrom) {
                             toRemove.push(d);
                         } else if (!d.spec || d.spec.structural !== true) {
                             if (expectedAuxPositions.has(d.from)) {
                                 matchedAuxCount++;
                             } else {
-                                prefixNonStructuralClean = false;
+                                preservedNonStructuralClean = false;
                                 break;
                             }
                         }
                     }
-                    if (prefixNonStructuralClean && matchedAuxCount === expectedAuxPositions.size) {
+                    if (preservedNonStructuralClean && matchedAuxCount === expectedAuxPositions.size) {
                         const toAdd = breaks
-                            .slice(commonPrefix)
+                            .slice(commonPrefix, bTail + 1)
                             .flatMap(b => createDecorationFromDecision(b, this.layout, totalGapSize, this.view.state.doc, this.visualMode));
                         newSet = initialInstalledSet.remove(toRemove).add(this.view.state.doc, toAdd);
                         usedIncremental = true;
@@ -3126,7 +3198,6 @@ export class PaginationController {
         }
 
         // Atualizar cache de prefixo/sufixo somente em passes íntegros (sem anomalias, bloqueios ou recusas)
-        this.externalStyleDrift = false;
         if (canSavePrefixCache && prePublishB0 && prePublishBLast) {
             this.prefixCache = {
                 lastDoc: initialDoc,
