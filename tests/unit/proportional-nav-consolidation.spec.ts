@@ -230,6 +230,83 @@ describe('Candidata consolidada — trabalho proporcional, textProbe, cedência 
             expect((controller as any).prefixCache).toBeNull();
         });
 
+        it('recusa e descarta cache não convergido (converged=false) em edição externa e em performLayout', () => {
+            editor = new Editor({
+                element: container,
+                extensions: [
+                    StarterKit,
+                    PaginationExtension.configure({ visualMode: 'composed' }),
+                ],
+                content: '<p>Primeiro paragrafo.</p><p>Segundo paragrafo.</p><p>Terceiro paragrafo.</p>',
+            });
+
+            const controller = (editor.storage as any).pagination.controller as PaginationController;
+            const makeUnconvergedCache = () => ({
+                lastDoc: editor!.state.doc,
+                docSize: editor!.state.doc.content.size,
+                blockCount: editor!.state.doc.childCount,
+                layoutSignature: (controller as any).computeLayoutSignature(),
+                editorWidth: 816,
+                fontSignature: '',
+                fontsStatus: 'loaded',
+                fontsCount: 0,
+                dpr: 1,
+                converged: false,
+                firstBlockTopRel: 0,
+                firstBlockBottomRel: 24,
+                lastBlockTopRel: 80,
+                lastBlockBottomRel: 104,
+                checkpoints: [
+                    {
+                        decision: makeBreak(22, 220),
+                        targetNeutralYRel: 864,
+                        resumePos: 23,
+                        dependencyEnd: 24,
+                        anchorBlockIdx: 0,
+                        anchorBlockStart: 0,
+                        anchorBlockTopRel: 0,
+                        anchorBlockBottomRel: 24,
+                    },
+                ],
+                dirtyStartPos: 45,
+                dirtyEndPos: 46,
+            });
+
+            // 1. Edição externa subsequente descarta imediatamente cache com converged=false
+            (controller as any).prefixCache = makeUnconvergedCache();
+            const endPos = editor.state.doc.content.size - 1;
+            editor.view.dispatch(editor.state.tr.insertText('Z', endPos));
+            expect((controller as any).prefixCache).toBeNull();
+
+            // 2. Defesa em profundidade: mesmo se injetado diretamente antes de performLayout,
+            // cache com converged=false não pode semear prefixo (seedPrefixBreaks não é chamado)
+            (controller as any).prefixCache = makeUnconvergedCache();
+            const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+            const origGetBCR = editor.view.dom.getBoundingClientRect;
+            Object.defineProperty(editor.view.dom, 'offsetHeight', { value: 1200, configurable: true });
+            editor.view.dom.getBoundingClientRect = () => ({
+                top: 0, left: 0, right: 816, bottom: 1200, width: 816, height: 1200, x: 0, y: 0, toJSON: () => ({}),
+            }) as DOMRect;
+            const origSeed = PlanningContext.prototype.seedPrefixBreaks;
+            let seedCalls = 0;
+            PlanningContext.prototype.seedPrefixBreaks = function (...args: any[]) {
+                seedCalls++;
+                return origSeed.apply(this, args as any);
+            };
+            try {
+                (controller as any).performLayout();
+                expect(seedCalls).toBe(0);
+            } finally {
+                PlanningContext.prototype.seedPrefixBreaks = origSeed;
+                editor.view.dom.getBoundingClientRect = origGetBCR;
+                if (origOffsetHeight) {
+                    Object.defineProperty(editor.view.dom, 'offsetHeight', origOffsetHeight);
+                } else {
+                    delete (editor.view.dom as any).offsetHeight;
+                }
+            }
+        });
+
         it('cancelYieldedConvergenceCycle cancela yield pendente sem perder aguardantes de whenLayoutStable()', () => {
             editor = new Editor({
                 element: container,

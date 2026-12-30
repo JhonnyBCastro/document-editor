@@ -544,10 +544,14 @@ export class PaginationController {
         if (forceFullInvalidation) {
             this.prefixCache = null;
         } else if (this.prefixCache) {
-            if (dirtyPos < this.prefixCache.dirtyStartPos) {
-                this.prefixCache.dirtyStartPos = dirtyPos;
+            if (!this.prefixCache.converged) {
+                this.prefixCache = null;
+            } else {
+                if (dirtyPos < this.prefixCache.dirtyStartPos) {
+                    this.prefixCache.dirtyStartPos = dirtyPos;
+                }
+                this.prefixCache.dirtyEndPos = Math.max(this.prefixCache.dirtyEndPos, dirtyPos);
             }
-            this.prefixCache.dirtyEndPos = Math.max(this.prefixCache.dirtyEndPos, dirtyPos);
         }
         this.publicationInvalidationsInAttempt = 0;
         this.publicationRecoveryExhausted = false;
@@ -1177,7 +1181,8 @@ export class PaginationController {
 
         const hadExternalStyleDrift = this.externalStyleDrift;
         this.externalStyleDrift = false;
-        if (hasRealCssLayout && this.prefixCache && !hadExternalStyleDrift && blocks.length > 0) {
+        // Reaproveitamento de planejamento (prefixo e sufixo) estritamente restrito a caches convergidos.
+        if (hasRealCssLayout && this.prefixCache && this.prefixCache.converged && !hadExternalStyleDrift && blocks.length > 0) {
             const cache = this.prefixCache;
             const envMatches =
                 cache.checkpoints.length > 0 &&
@@ -3036,20 +3041,18 @@ export class PaginationController {
 
         let bTail = breaks.length - 1;
         let sTail = currentStructural.length - 1;
-        let lastDiffPos = -1;
         if (changed) {
             while (bTail >= commonPrefix && sTail >= commonPrefix && areBreakAndDecorationEqual(breaks[bTail], currentStructural[sTail])) {
                 bTail--;
                 sTail--;
             }
-            const lastBreakDiff = bTail >= commonPrefix ? breaks[bTail].pos : -1;
-            const lastStructDiff = sTail >= commonPrefix ? currentStructural[sTail].from : -1;
-            lastDiffPos = Math.max(lastBreakDiff, lastStructDiff, Number.isFinite(firstDiffPos) ? firstDiffPos : -1);
         }
         const commonSuffix = changed ? (breaks.length - 1 - bTail) : 0;
 
-        // Medir âncoras de cache (b0 e bLast) ANTES de qualquer publicação DOM para consistência estrita com ctx/startY
+        // Medir âncoras de cache (b0 e bLast) ANTES de qualquer publicação DOM e somente em passes convergidos (`!changed`),
+        // eliminando persistência e reaproveitamento de estado intermediário não convergido.
         const canSavePrefixCache =
+            !changed &&
             hasRealCssLayout &&
             canRecordCheckpoints &&
             pos >= docSize &&
@@ -3100,8 +3103,20 @@ export class PaginationController {
                     : -1;
                 const changedMaxFrom = Math.max(lastChangedBreakMax, lastChangedStructMax);
 
-                let suffixSizesValid = true;
-                if (commonSuffix > 0) {
+                let preservedRowSpacersValid = true;
+                for (let i = 0; i < commonPrefix; i++) {
+                    const br = breaks[i];
+                    if (br.renderer === 'table-row-spacer') {
+                        const st = currentStructural[i];
+                        const trNode = this.view.state.doc.nodeAt(br.pos);
+                        const trSize = trNode ? trNode.nodeSize : 0;
+                        if (st.to - st.from !== trSize) {
+                            preservedRowSpacersValid = false;
+                            break;
+                        }
+                    }
+                }
+                if (preservedRowSpacersValid && commonSuffix > 0) {
                     for (let i = 0; i < commonSuffix; i++) {
                         const br = breaks[bTail + 1 + i];
                         if (br.renderer === 'table-row-spacer') {
@@ -3109,7 +3124,7 @@ export class PaginationController {
                             const trNode = this.view.state.doc.nodeAt(br.pos);
                             const trSize = trNode ? trNode.nodeSize : 0;
                             if (st.to - st.from !== trSize) {
-                                suffixSizesValid = false;
+                                preservedRowSpacersValid = false;
                                 break;
                             }
                         }
@@ -3117,7 +3132,7 @@ export class PaginationController {
                 }
 
                 if (
-                    suffixSizesValid &&
+                    preservedRowSpacersValid &&
                     lastKeptPrefixMaxFrom < firstDiffPos &&
                     changedMaxFrom < firstKeptSuffixFrom &&
                     firstDiffPos <= firstKeptSuffixFrom
@@ -3197,7 +3212,7 @@ export class PaginationController {
             }
         }
 
-        // Atualizar cache de prefixo/sufixo somente em passes íntegros (sem anomalias, bloqueios ou recusas)
+        // Atualizar cache de prefixo/sufixo somente em passes convergidos e íntegros (sem mutações, anomalias, bloqueios ou recusas)
         if (canSavePrefixCache && prePublishB0 && prePublishBLast) {
             this.prefixCache = {
                 lastDoc: initialDoc,
@@ -3209,14 +3224,14 @@ export class PaginationController {
                 fontsStatus,
                 fontsCount,
                 dpr,
-                converged: !changed,
+                converged: true,
                 firstBlockTopRel: prePublishB0.topRel,
                 firstBlockBottomRel: prePublishB0.bottomRel,
                 lastBlockTopRel: prePublishBLast.topRel,
                 lastBlockBottomRel: prePublishBLast.bottomRel,
                 checkpoints: newCheckpoints,
-                dirtyStartPos: changed ? firstDiffPos : Infinity,
-                dirtyEndPos: changed ? lastDiffPos : -1,
+                dirtyStartPos: Infinity,
+                dirtyEndPos: -1,
             };
         } else {
             this.prefixCache = null;
