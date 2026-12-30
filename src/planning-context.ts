@@ -266,19 +266,6 @@ export class PlanningContext {
         this._contextEpoch++;
     }
 
-    /** Anexa sufixo de quebras validadas após convergência de fronteira (Tail Convergence). */
-    public appendSuffixBreaks(decisions: readonly BreakDecision[], finalTargetNeutralY: number): void {
-        let running = this.plannedPrefixDisp[this.plannedPrefixDisp.length - 1] ?? 0;
-        for (let i = 0; i < decisions.length; i++) {
-            const b = decisions[i];
-            this.breaks.push(b);
-            running += b.effectiveDisplacement;
-            this.plannedPrefixDisp.push(running);
-        }
-        this.targetNeutralY = finalTargetNeutralY;
-        this._contextEpoch++;
-    }
-
     /** Retorna o índice da primeira decoração estrutural instalada com `d.from >= atPos`, ou `len`. */
     public findFirstInstalledIndexAtOrAfter(atPos: number): number {
         const froms = this.installedFroms;

@@ -38,7 +38,12 @@ import {
 
 export type PaginationPublicationResult =
     | { status: 'installed' }
-    | { status: 'invalidated_by_doc_change'; previousDoc: any; currentDoc: any };
+    | {
+        status: 'invalidated_by_doc_change';
+        previousDoc: any;
+        currentDoc: any;
+        stage?: 'before_dispatch' | 'after_apply';
+    };
 
 export interface PaginationDecorationBridge {
     read(view: EditorView): DecorationSet;
@@ -125,7 +130,6 @@ interface BreakCheckpoint {
 interface PrefixCacheState {
     lastDoc: any;
     docSize: number;
-    blockCount: number;
     layoutSignature: string;
     editorWidth: number;
     fontSignature: string;
@@ -135,11 +139,8 @@ interface PrefixCacheState {
     converged: boolean;
     firstBlockTopRel: number;
     firstBlockBottomRel: number;
-    lastBlockTopRel: number;
-    lastBlockBottomRel: number;
     checkpoints: BreakCheckpoint[];
     dirtyStartPos: number;
-    dirtyEndPos: number;
 }
 
 function findBlockIndexAtPos(blocks: readonly TopLevelBlockInfo[], pos: number): number {
@@ -185,31 +186,6 @@ function cloneBreakDecision(b: BreakDecision): BreakDecision {
         ...b,
         reasons: [...b.reasons],
     };
-}
-
-function areReasonsEqual(a: readonly string[], b: readonly string[]): boolean {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-        if (a[i] !== b[i]) return false;
-    }
-    return true;
-}
-
-function findCheckpointByMappedPos(
-    checkpoints: readonly BreakCheckpoint[],
-    targetPos: number,
-    docDelta: number
-): number {
-    let lo = 0;
-    let hi = checkpoints.length - 1;
-    while (lo <= hi) {
-        const mid = (lo + hi) >>> 1;
-        const mapped = checkpoints[mid].decision.pos + docDelta;
-        if (mapped < targetPos) lo = mid + 1;
-        else if (mapped > targetPos) hi = mid - 1;
-        else return mid;
-    }
-    return -1;
 }
 
 /**
@@ -550,7 +526,6 @@ export class PaginationController {
                 if (dirtyPos < this.prefixCache.dirtyStartPos) {
                     this.prefixCache.dirtyStartPos = dirtyPos;
                 }
-                this.prefixCache.dirtyEndPos = Math.max(this.prefixCache.dirtyEndPos, dirtyPos);
             }
         }
         this.publicationInvalidationsInAttempt = 0;
@@ -1174,14 +1149,9 @@ export class PaginationController {
         let canRecordCheckpoints = hasRealCssLayout && blocks.length > 0;
         let maxProbedPosSinceLastBreak = 0;
 
-        let tailCache: PrefixCacheState | null = null;
-        let tailDocDelta = 0;
-        let tailBlockDelta = 0;
-        let safeTailStartPos = Infinity;
-
         const hadExternalStyleDrift = this.externalStyleDrift;
         this.externalStyleDrift = false;
-        // Reaproveitamento de planejamento (prefixo e sufixo) estritamente restrito a caches convergidos.
+        // Reaproveitamento de planejamento restrito a prefixo de cache convergido (sem atalho de sufixo).
         if (hasRealCssLayout && this.prefixCache && this.prefixCache.converged && !hadExternalStyleDrift && blocks.length > 0) {
             const cache = this.prefixCache;
             const envMatches =
@@ -1195,45 +1165,17 @@ export class PaginationController {
 
             if (envMatches) {
                 let effectiveDirtyStart = cache.dirtyStartPos;
-                let effectiveDirtyEndNew = cache.dirtyEndPos;
 
                 if (initialDoc !== cache.lastDoc) {
                     const diffStart = cache.lastDoc?.content?.findDiffStart?.(initialDoc.content);
-                    const diffEnd = cache.lastDoc?.content?.findDiffEnd?.(initialDoc.content);
                     if (diffStart === null) {
                         if (cache.dirtyStartPos === Infinity) {
                             effectiveDirtyStart = Infinity;
-                            effectiveDirtyEndNew = -1;
                         }
                     } else if (typeof diffStart === 'number' && Number.isFinite(diffStart)) {
                         effectiveDirtyStart = Math.min(effectiveDirtyStart, diffStart);
-                        const endFromDiff = diffEnd && typeof diffEnd.b === 'number' && Number.isFinite(diffEnd.b)
-                            ? diffEnd.b
-                            : docSize;
-                        effectiveDirtyEndNew = Math.max(effectiveDirtyEndNew, endFromDiff, effectiveDirtyStart);
                     } else {
                         effectiveDirtyStart = 0;
-                        effectiveDirtyEndNew = docSize;
-                    }
-                }
-
-                // Preparar convergência de sufixo (Tail Convergence) somente quando a base em cache estava convergida
-                if (cache.converged && effectiveDirtyEndNew < docSize) {
-                    tailCache = cache;
-                    tailDocDelta = docSize - cache.docSize;
-                    tailBlockDelta = blocks.length - cache.blockCount;
-                    if (effectiveDirtyEndNew < 0) {
-                        safeTailStartPos = -1;
-                    } else {
-                        const endBlkIdx = findBlockIndexAtPos(blocks, Math.min(docSize - 1, effectiveDirtyEndNew));
-                        if (endBlkIdx >= 0) {
-                            safeTailStartPos = blocks[endBlkIdx].end;
-                            if (blocks[endBlkIdx].isHeading && endBlkIdx + 1 < blocks.length) {
-                                safeTailStartPos = blocks[endBlkIdx + 1].end;
-                            }
-                        } else {
-                            safeTailStartPos = docSize;
-                        }
                     }
                 }
 
@@ -1321,108 +1263,6 @@ export class PaginationController {
                 }
             }
         }
-
-        const tryTailConvergence = (latest: BreakDecision, resumePos: number): boolean => {
-            if (!tailCache || !canRecordCheckpoints) return false;
-            if (latest.pos <= safeTailStartPos) return false;
-            if (
-                ctx.blockedRegions.length > 0 ||
-                ctx.refusedUnitContinuities.length > 0 ||
-                ctx.openRowEvaluations.length > 0 ||
-                ctx.intraparTableBreakMeta.size > 0 ||
-                ctx.intrarowTableMeta.size > 0 ||
-                inDegenerateRegion
-            ) {
-                return false;
-            }
-            const oldIdx = findCheckpointByMappedPos(tailCache.checkpoints, latest.pos, tailDocDelta);
-            if (oldIdx < 0 || oldIdx + 1 >= tailCache.checkpoints.length) return false;
-
-            const oldCp = tailCache.checkpoints[oldIdx];
-            if (
-                oldCp.decision.renderer !== latest.renderer ||
-                oldCp.decision.origin !== latest.origin ||
-                !areReasonsEqual(oldCp.decision.reasons, latest.reasons) ||
-                oldCp.resumePos + tailDocDelta !== resumePos
-            ) {
-                return false;
-            }
-
-            const newTargetRel = ctx.targetNeutralY - startY;
-            const dy = newTargetRel - oldCp.targetNeutralYRel;
-            if (!Number.isFinite(dy)) return false;
-
-            // Verificar que todas as quebras restantes do sufixo já estão exatamente instaladas em currentStructural
-            const firstSuffixMappedPos = tailCache.checkpoints[oldIdx + 1].decision.pos + tailDocDelta;
-            const structStartIdx = ctx.findFirstInstalledIndexAtOrAfter(firstSuffixMappedPos);
-            const remainingCount = tailCache.checkpoints.length - (oldIdx + 1);
-            if (structStartIdx + remainingCount !== currentStructural.length) {
-                return false;
-            }
-            for (let i = 0; i < remainingCount; i++) {
-                const cp = tailCache.checkpoints[oldIdx + 1 + i];
-                const cur = currentStructural[structStartIdx + i];
-                const mappedPos = cp.decision.pos + tailDocDelta;
-                if (
-                    cur.from !== mappedPos ||
-                    cur.spec.effectiveDisplacement !== cp.decision.effectiveDisplacement ||
-                    cur.spec.origin !== cp.decision.origin ||
-                    cur.spec.renderer !== cp.decision.renderer ||
-                    !areReasonsEqual(cur.spec.reasons, cp.decision.reasons)
-                ) {
-                    return false;
-                }
-            }
-
-            // Spot-check geométrico do sufixo (último checkpoint e último bloco do documento)
-            const lastOldCp = tailCache.checkpoints[tailCache.checkpoints.length - 1];
-            const mappedLastAnchorIdx = lastOldCp.anchorBlockIdx + tailBlockDelta;
-            const mappedLastAnchorBlk = blocks[mappedLastAnchorIdx];
-            if (!mappedLastAnchorBlk || mappedLastAnchorBlk.start !== lastOldCp.anchorBlockStart + tailDocDelta) {
-                return false;
-            }
-            const mAnchor = this.measureTopLevelBlockRel(mappedLastAnchorBlk.start, mappedLastAnchorBlk.end, docSize, startY, ctx);
-            if (
-                !mAnchor ||
-                Math.abs((mAnchor.topRel - lastOldCp.anchorBlockTopRel) - dy) > 0.1 ||
-                Math.abs((mAnchor.bottomRel - lastOldCp.anchorBlockBottomRel) - dy) > 0.1
-            ) {
-                return false;
-            }
-            const lastBlk = blocks[blocks.length - 1];
-            const mLast = this.measureTopLevelBlockRel(lastBlk.start, lastBlk.end, docSize, startY, ctx);
-            if (
-                !mLast ||
-                Math.abs((mLast.topRel - tailCache.lastBlockTopRel) - dy) > 0.1 ||
-                Math.abs((mLast.bottomRel - tailCache.lastBlockBottomRel) - dy) > 0.1
-            ) {
-                return false;
-            }
-
-            // Convergência de sufixo verificada: anexar todas as quebras restantes mapeadas
-            const suffixDecisions: BreakDecision[] = [];
-            for (let i = oldIdx + 1; i < tailCache.checkpoints.length; i++) {
-                const cp = tailCache.checkpoints[i];
-                const mappedDec: BreakDecision = {
-                    ...cp.decision,
-                    pos: cp.decision.pos + tailDocDelta,
-                    reasons: [...cp.decision.reasons],
-                };
-                suffixDecisions.push(mappedDec);
-                newCheckpoints.push({
-                    decision: cloneBreakDecision(mappedDec),
-                    targetNeutralYRel: cp.targetNeutralYRel + dy,
-                    resumePos: cp.resumePos + tailDocDelta,
-                    dependencyEnd: cp.dependencyEnd + tailDocDelta,
-                    anchorBlockIdx: cp.anchorBlockIdx + tailBlockDelta,
-                    anchorBlockStart: cp.anchorBlockStart + tailDocDelta,
-                    anchorBlockTopRel: cp.anchorBlockTopRel + dy,
-                    anchorBlockBottomRel: cp.anchorBlockBottomRel + dy,
-                });
-            }
-            ctx.appendSuffixBreaks(suffixDecisions, startY + lastOldCp.targetNeutralYRel + dy);
-            return true;
-        };
 
         const recordCheckpointForLatestBreak = (resumePos: number, extraDepEnd: number): void => {
             if (!canRecordCheckpoints) return;
@@ -2950,10 +2790,6 @@ export class PaginationController {
                           );
                 recordCheckpointForLatestBreak(pos, candidateDepEnd);
                 lastNonOverflowPos = -1;
-                if (tryTailConvergence(decision, pos)) {
-                    pos = docSize;
-                    break;
-                }
                 continue;
             }
 
@@ -3069,12 +2905,8 @@ export class PaginationController {
         const prePublishB0 = canSavePrefixCache
             ? this.measureTopLevelBlockRel(blocks[0].start, blocks[0].end, docSize, startY, ctx)
             : null;
-        const prePublishBLast = canSavePrefixCache && prePublishB0
-            ? this.measureTopLevelBlockRel(blocks[blocks.length - 1].start, blocks[blocks.length - 1].end, docSize, startY, ctx)
-            : null;
 
         if (changed) {
-            this.prevFragmentedCellSignature = combinedFrameSignature;
             let newSet: DecorationSet;
             const canIncrementalDecoUpdate =
                 (commonPrefix > 0 || commonSuffix > 0) &&
@@ -3193,10 +3025,19 @@ export class PaginationController {
             if (this.isDestroyed) {
                 throw new Error('PaginationController: controller was destroyed during layout publication.');
             }
-            this.pendingCyclePublishedChanges = true;
-            this.lastPublishedLayoutSignature = layoutSignature;
 
             if (publicationResult && publicationResult.status === 'invalidated_by_doc_change') {
+                // Distinção FI-PC-01 / FI-PC-03:
+                // - 'before_dispatch': interrupção antes do dispatch (ex.: domObserver.forceFlush(true));
+                //   nenhum efeito foi instalado nem remapeado -> preserva pendingCyclePublishedChanges anterior,
+                //   lastPublishedLayoutSignature e prevFragmentedCellSignature referentes à disposição instalada.
+                // - 'after_apply' (ou legado sem stage): publicação processada pelo plugin e remapeada ->
+                //   contabiliza a publicação efetivamente adquirida.
+                if (publicationResult.stage !== 'before_dispatch') {
+                    this.prevFragmentedCellSignature = combinedFrameSignature;
+                    this.pendingCyclePublishedChanges = true;
+                    this.lastPublishedLayoutSignature = layoutSignature;
+                }
                 this.prefixCache = null;
                 this.publicationInvalidationsInAttempt += 1;
                 this.lastPassOutcome = 'aborted';
@@ -3210,14 +3051,17 @@ export class PaginationController {
                 }
                 return;
             }
+
+            this.prevFragmentedCellSignature = combinedFrameSignature;
+            this.pendingCyclePublishedChanges = true;
+            this.lastPublishedLayoutSignature = layoutSignature;
         }
 
-        // Atualizar cache de prefixo/sufixo somente em passes convergidos e íntegros (sem mutações, anomalias, bloqueios ou recusas)
-        if (canSavePrefixCache && prePublishB0 && prePublishBLast) {
+        // Atualizar cache de prefixo somente em passes convergidos e íntegros (sem mutações, anomalias, bloqueios ou recusas)
+        if (canSavePrefixCache && prePublishB0) {
             this.prefixCache = {
                 lastDoc: initialDoc,
                 docSize,
-                blockCount: blocks.length,
                 layoutSignature,
                 editorWidth: editorRect.width,
                 fontSignature,
@@ -3227,11 +3071,8 @@ export class PaginationController {
                 converged: true,
                 firstBlockTopRel: prePublishB0.topRel,
                 firstBlockBottomRel: prePublishB0.bottomRel,
-                lastBlockTopRel: prePublishBLast.topRel,
-                lastBlockBottomRel: prePublishBLast.bottomRel,
                 checkpoints: newCheckpoints,
                 dirtyStartPos: Infinity,
-                dirtyEndPos: -1,
             };
         } else {
             this.prefixCache = null;

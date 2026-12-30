@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { Editor } from '@tiptap/core';
+import { Editor, Extension } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
-import { TextSelection } from '@tiptap/pm/state';
+import { Plugin, TextSelection } from '@tiptap/pm/state';
 import { DecorationSet } from '@tiptap/pm/view';
 import { PlanningContext } from '../../src/planning-context';
 import { PaginationExtension, PaginationPluginKey } from '../../src/extension';
@@ -71,7 +71,7 @@ describe('Candidata consolidada — trabalho proporcional, textProbe, cedência 
         expect(Number.isNaN(ctxOverflow.getInstalledDisplacementBefore(501))).toBe(true);
     });
 
-    it('PlanningContext: seedPrefixBreaks, incorporateBreak, revertScope e appendSuffixBreaks', () => {
+    it('PlanningContext: seedPrefixBreaks, incorporateBreak e revertScope (sem atalho de sufixo)', () => {
         const ctx = new PlanningContext({
             installedStructural: [],
             docSize: 5000,
@@ -80,6 +80,8 @@ describe('Candidata consolidada — trabalho proporcional, textProbe, cedência 
             totalGapSize: 220,
             initialTargetNeutralY: 960,
         });
+
+        expect((ctx as any).appendSuffixBreaks).toBeUndefined();
 
         ctx.seedPrefixBreaks([makeBreak(500, 230), makeBreak(1000, 250)], 2688);
         expect(ctx.breaks.length).toBe(2);
@@ -104,13 +106,6 @@ describe('Candidata consolidada — trabalho proporcional, textProbe, cedência 
         expect(rev.revertedBreaksCount).toBe(1);
         expect(ctx.breaks.length).toBe(2);
         expect(ctx.getPlannedDisplacementBefore(2000, false)).toBe(480);
-
-        ctx.appendSuffixBreaks([makeBreak(2000, 240), makeBreak(3000, 260)], 4400);
-        expect(ctx.breaks.length).toBe(4);
-        expect(ctx.targetNeutralY).toBe(4400);
-        expect(ctx.getPlannedDisplacementBefore(2000, false)).toBe(480);
-        expect(ctx.getPlannedDisplacementBefore(2000, true)).toBe(720);
-        expect(ctx.getPlannedDisplacementBefore(3001, false)).toBe(980);
     });
 
     it('createTextProbe: delega corretamente para view.coordsAtPos em composição, não-latino e Range indisponível', () => {
@@ -183,7 +178,7 @@ describe('Candidata consolidada — trabalho proporcional, textProbe, cedência 
             container.remove();
         });
 
-        it('propaga dirtyStartPos/dirtyEndPos, respeita converged=false e invalida em paginationSettingsChanged / styleDrift', () => {
+        it('propaga dirtyStartPos, respeita converged=false e invalida em paginationSettingsChanged / styleDrift', () => {
             editor = new Editor({
                 element: container,
                 extensions: [
@@ -197,7 +192,6 @@ describe('Candidata consolidada — trabalho proporcional, textProbe, cedência 
             (controller as any).prefixCache = {
                 lastDoc: editor.state.doc,
                 docSize: editor.state.doc.content.size,
-                blockCount: editor.state.doc.childCount,
                 layoutSignature: 'sig',
                 editorWidth: 816,
                 fontSignature: 'font',
@@ -207,11 +201,8 @@ describe('Candidata consolidada — trabalho proporcional, textProbe, cedência 
                 converged: true,
                 firstBlockTopRel: 0,
                 firstBlockBottomRel: 24,
-                lastBlockTopRel: 80,
-                lastBlockBottomRel: 104,
                 checkpoints: [],
                 dirtyStartPos: Infinity,
-                dirtyEndPos: -1,
             };
 
             const endPos = editor.state.doc.content.size - 1;
@@ -244,7 +235,6 @@ describe('Candidata consolidada — trabalho proporcional, textProbe, cedência 
             const makeUnconvergedCache = () => ({
                 lastDoc: editor!.state.doc,
                 docSize: editor!.state.doc.content.size,
-                blockCount: editor!.state.doc.childCount,
                 layoutSignature: (controller as any).computeLayoutSignature(),
                 editorWidth: 816,
                 fontSignature: '',
@@ -254,8 +244,6 @@ describe('Candidata consolidada — trabalho proporcional, textProbe, cedência 
                 converged: false,
                 firstBlockTopRel: 0,
                 firstBlockBottomRel: 24,
-                lastBlockTopRel: 80,
-                lastBlockBottomRel: 104,
                 checkpoints: [
                     {
                         decision: makeBreak(22, 220),
@@ -269,7 +257,6 @@ describe('Candidata consolidada — trabalho proporcional, textProbe, cedência 
                     },
                 ],
                 dirtyStartPos: 45,
-                dirtyEndPos: 46,
             });
 
             // 1. Edição externa subsequente descarta imediatamente cache com converged=false
@@ -414,6 +401,345 @@ describe('Candidata consolidada — trabalho proporcional, textProbe, cedência 
                 viewAny.hasFocus = origHasFocus;
                 viewAny.domObserver.pendingRecords = origPendingRecords;
                 viewAny.domObserver.forceFlush = origForceFlush;
+            }
+        });
+
+        it('FI-PC-03: contrasta interrupção before_dispatch (sem e com pendência prévia) vs after_apply e limite de terminalidade', async () => {
+            // Helper para montar editor com geometria controlada em JSDOM e captura de onLayoutStable
+            const setupControlledEditor = (extraExtensions: any[] = []) => {
+                const stableEvents: Array<{ snap: LayoutSnapshot; docText: string; docRef: any }> = [];
+                const ed = new Editor({
+                    element: container,
+                    extensions: [
+                        StarterKit,
+                        PaginationExtension.configure({
+                            visualMode: 'composed',
+                            onLayoutStable: (snap) => {
+                                stableEvents.push({
+                                    snap,
+                                    docText: ed.state.doc.textContent,
+                                    docRef: ed.state.doc,
+                                });
+                            },
+                        }),
+                        ...extraExtensions,
+                    ],
+                    content: '<p>Bloco inicial de controle.</p><p>Segundo bloco de controle.</p>',
+                });
+                const ctrl = (ed.storage as any).pagination.controller as PaginationController;
+                // Cancelar debounce automático inicial para condução determinística síncrona dos passes
+                if ((ctrl as any).renderTimeout) {
+                    clearTimeout((ctrl as any).renderTimeout);
+                    (ctrl as any).renderTimeout = null;
+                }
+                const origGetBCR = ed.view.dom.getBoundingClientRect;
+                ed.view.dom.getBoundingClientRect = () => ({
+                    top: 0, left: 0, right: 816, bottom: 1400, width: 816, height: 1400, x: 0, y: 0, toJSON: () => ({}),
+                }) as DOMRect;
+                const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+                Object.defineProperty(ed.view.dom, 'offsetHeight', { value: 1400, configurable: true });
+                const cleanup = () => {
+                    ed.view.dom.getBoundingClientRect = origGetBCR;
+                    if (origOffsetHeight) {
+                        Object.defineProperty(ed.view.dom, 'offsetHeight', origOffsetHeight);
+                    } else {
+                        delete (ed.view.dom as any).offsetHeight;
+                    }
+                    ed.destroy();
+                };
+                return { ed, ctrl, stableEvents, cleanup };
+            };
+
+            // ── CASO 1: before_dispatch SEM pendência prévia + recuperação com efeitos equivalentes (sem nova instalação) ──
+            {
+                const { ed, ctrl, stableEvents, cleanup } = setupControlledEditor();
+                const viewAny = ed.view as any;
+                const origHasFocus = viewAny.hasFocus;
+                const origPendingRecords = viewAny.domObserver.pendingRecords.bind(viewAny.domObserver);
+                const origForceFlush = viewAny.domObserver.forceFlush.bind(viewAny.domObserver);
+                const origCoords = ed.view.coordsAtPos.bind(ed.view);
+                try {
+                    const installedSig = 'installed-sig-before-abort';
+                    (ctrl as any).lastPublishedLayoutSignature = installedSig;
+                    (ctrl as any).pendingCyclePublishedChanges = false;
+                    const revBefore = (ctrl as any).revision;
+
+                    // Doc original provoca overflow no bloco 2 (changed=true); após '!' inserido em forceFlush, não há overflow (equivalente a vazio)
+                    ed.view.coordsAtPos = ((pos: number) => {
+                        const hasMarker = ed.state.doc.textContent.includes('!');
+                        const secondStart = ed.state.doc.child(0).nodeSize;
+                        const top = !hasMarker && pos >= secondStart ? 1100 : 120;
+                        return { top, bottom: top + 20, left: 96, right: 200 };
+                    }) as any;
+
+                    let flushTriggered = false;
+                    viewAny.hasFocus = () => true;
+                    viewAny.domObserver.pendingRecords = () => [];
+                    viewAny.domObserver.forceFlush = (always?: boolean) => {
+                        if (always && !flushTriggered) {
+                            flushTriggered = true;
+                            ed.view.dispatch(ed.state.tr.insertText('!', 1));
+                        }
+                        return origForceFlush(always);
+                    };
+
+                    const waiterPromise = ctrl.whenLayoutStable();
+                    if ((ctrl as any).renderTimeout) {
+                        clearTimeout((ctrl as any).renderTimeout);
+                        (ctrl as any).renderTimeout = null;
+                    }
+
+                    const docBefore = ed.state.doc;
+                    const publishSpyResults: any[] = [];
+                    const origPublish = (ctrl as any).decorationBridge.publish.bind((ctrl as any).decorationBridge);
+                    (ctrl as any).decorationBridge.publish = (...args: any[]) => {
+                        const r = origPublish(...args);
+                        publishSpyResults.push(r);
+                        return r;
+                    };
+
+                    // Passe 1: interrompido em before_dispatch durante forceFlush(true)
+                    (ctrl as any).performLayout();
+                    expect(publishSpyResults.length).toBe(1);
+                    expect(publishSpyResults[0].status).toBe('invalidated_by_doc_change');
+                    expect(publishSpyResults[0].stage).toBe('before_dispatch');
+                    expect(ed.state.doc).not.toBe(docBefore);
+                    expect((ctrl as any).pendingCyclePublishedChanges).toBe(false);
+                    expect((ctrl as any).lastPublishedLayoutSignature).toBe(installedSig);
+                    expect((ctrl as any).prefixCache).toBeNull();
+                    expect((ctrl as any).publicationInvalidationsInAttempt).toBe(1);
+                    expect(stableEvents.length).toBe(0);
+
+                    // Cancelar timer reagendado e executar passe de recuperação com efeitos equivalentes (sem nova instalação)
+                    if ((ctrl as any).renderTimeout) {
+                        clearTimeout((ctrl as any).renderTimeout);
+                        (ctrl as any).renderTimeout = null;
+                    }
+                    const docAfterFlush = ed.state.doc;
+                    (ctrl as any).performLayout();
+
+                    expect(publishSpyResults.length).toBe(1); // nenhuma nova instalação!
+                    expect((ctrl as any).revision).toBe(revBefore); // NÃO incrementou revision!
+                    expect((ctrl as any).lastPublishedLayoutSignature).toBe(installedSig);
+                    expect(stableEvents.length).toBe(1);
+                    expect(stableEvents[0].docRef).toBe(docAfterFlush);
+                    expect(stableEvents[0].snap.revision).toBe(revBefore);
+
+                    const waiterSnap = await waiterPromise;
+                    expect(waiterSnap.revision).toBe(revBefore);
+                } finally {
+                    ed.view.coordsAtPos = origCoords;
+                    viewAny.hasFocus = origHasFocus;
+                    viewAny.domObserver.pendingRecords = origPendingRecords;
+                    viewAny.domObserver.forceFlush = origForceFlush;
+                    cleanup();
+                }
+            }
+
+            // ── CASO 2: before_dispatch COM pendência legítima prévia + recuperação sem nova instalação ──
+            {
+                const { ed, ctrl, stableEvents, cleanup } = setupControlledEditor();
+                const viewAny = ed.view as any;
+                const origHasFocus = viewAny.hasFocus;
+                const origPendingRecords = viewAny.domObserver.pendingRecords.bind(viewAny.domObserver);
+                const origForceFlush = viewAny.domObserver.forceFlush.bind(viewAny.domObserver);
+                const origCoords = ed.view.coordsAtPos.bind(ed.view);
+                try {
+                    const installedSig = 'installed-sig-from-prior-pass';
+                    (ctrl as any).lastPublishedLayoutSignature = installedSig;
+                    (ctrl as any).pendingCyclePublishedChanges = true; // pendência legítima anterior
+                    const revBefore = (ctrl as any).revision;
+
+                    ed.view.coordsAtPos = ((pos: number) => {
+                        const hasMarker = ed.state.doc.textContent.includes('!');
+                        const secondStart = ed.state.doc.child(0).nodeSize;
+                        const top = !hasMarker && pos >= secondStart ? 1100 : 120;
+                        return { top, bottom: top + 20, left: 96, right: 200 };
+                    }) as any;
+
+                    let flushTriggered = false;
+                    viewAny.hasFocus = () => true;
+                    viewAny.domObserver.pendingRecords = () => [];
+                    viewAny.domObserver.forceFlush = (always?: boolean) => {
+                        if (always && !flushTriggered) {
+                            flushTriggered = true;
+                            ed.view.dispatch(ed.state.tr.insertText('!', 1));
+                        }
+                        return origForceFlush(always);
+                    };
+
+                    const waiterPromise = ctrl.whenLayoutStable();
+                    if ((ctrl as any).renderTimeout) {
+                        clearTimeout((ctrl as any).renderTimeout);
+                        (ctrl as any).renderTimeout = null;
+                    }
+
+                    (ctrl as any).performLayout();
+                    // Pendência legítima prévia e assinatura instalada permanecem preservadas!
+                    expect((ctrl as any).pendingCyclePublishedChanges).toBe(true);
+                    expect((ctrl as any).lastPublishedLayoutSignature).toBe(installedSig);
+                    expect((ctrl as any).publicationInvalidationsInAttempt).toBe(1);
+                    expect(stableEvents.length).toBe(0);
+
+                    if ((ctrl as any).renderTimeout) {
+                        clearTimeout((ctrl as any).renderTimeout);
+                        (ctrl as any).renderTimeout = null;
+                    }
+                    const docAfterFlush = ed.state.doc;
+                    (ctrl as any).performLayout();
+
+                    expect((ctrl as any).revision).toBe(revBefore + 1); // contabilizou pendência legítima prévia!
+                    expect((ctrl as any).pendingCyclePublishedChanges).toBe(false);
+                    expect((ctrl as any).lastPublishedLayoutSignature).toBe(installedSig);
+                    expect(stableEvents.length).toBe(1);
+                    expect(stableEvents[0].docRef).toBe(docAfterFlush);
+
+                    const waiterSnap = await waiterPromise;
+                    expect(waiterSnap.revision).toBe(revBefore + 1);
+                } finally {
+                    ed.view.coordsAtPos = origCoords;
+                    viewAny.hasFocus = origHasFocus;
+                    viewAny.domObserver.pendingRecords = origPendingRecords;
+                    viewAny.domObserver.forceFlush = origForceFlush;
+                    cleanup();
+                }
+            }
+
+            // ── CASO 3: after_apply (processado pelo plugin e remapeado por appendTransaction) + recuperação sem nova instalação ──
+            {
+                let appendArmed = true;
+                const AppendMutator = Extension.create({
+                    name: 'testAppendMutator',
+                    addProseMirrorPlugins() {
+                        return [
+                            new Plugin({
+                                appendTransaction(transactions, _oldState, newState) {
+                                    if (!appendArmed) return null;
+                                    const hasPub = transactions.some((t) => Boolean(t.getMeta(PaginationPluginKey)));
+                                    if (!hasPub) return null;
+                                    appendArmed = false;
+                                    return newState.tr.insertText('!', 1);
+                                },
+                            }),
+                        ];
+                    },
+                });
+
+                const { ed, ctrl, stableEvents, cleanup } = setupControlledEditor([AppendMutator]);
+                const origCoords = ed.view.coordsAtPos.bind(ed.view);
+                try {
+                    const oldSig = 'old-installed-sig';
+                    const expectedSig = (ctrl as any).computeLayoutSignature();
+                    (ctrl as any).lastPublishedLayoutSignature = oldSig;
+                    (ctrl as any).pendingCyclePublishedChanges = false;
+                    const revBefore = (ctrl as any).revision;
+
+                    // Mesmo após inserir '!' na pos 1, o bloco 2 continua dando overflow na sua nova posição mapeada ->
+                    // recuperação converge com os efeitos já remapeados (changed=false, sem segunda instalação!)
+                    // Simula o deslocamento real de CSS adicionado pelas decorações estruturais já instaladas antes de `pos`.
+                    ed.view.coordsAtPos = ((pos: number) => {
+                        const secondStart = ed.state.doc.child(0).nodeSize;
+                        const installed = PaginationPluginKey.getState(ed.state)?.decorations?.find() ?? [];
+                        let disp = 0;
+                        for (const d of installed) {
+                            if (d.spec?.structural && d.from < pos) disp += d.spec.effectiveDisplacement;
+                        }
+                        const neutralTop = pos >= secondStart ? 1100 : 120;
+                        const top = neutralTop + disp;
+                        return { top, bottom: top + 20, left: 96, right: 200 };
+                    }) as any;
+
+                    const waiterPromise = ctrl.whenLayoutStable();
+                    if ((ctrl as any).renderTimeout) {
+                        clearTimeout((ctrl as any).renderTimeout);
+                        (ctrl as any).renderTimeout = null;
+                    }
+
+                    const publishSpyResults: any[] = [];
+                    const origPublish = (ctrl as any).decorationBridge.publish.bind((ctrl as any).decorationBridge);
+                    (ctrl as any).decorationBridge.publish = (...args: any[]) => {
+                        const r = origPublish(...args);
+                        publishSpyResults.push(r);
+                        return r;
+                    };
+
+                    // Passe 1: plugin processa replaceDecorations e appendTransaction remapeia sobre novo doc
+                    (ctrl as any).performLayout();
+                    expect(publishSpyResults.length).toBe(1);
+                    expect(publishSpyResults[0].status).toBe('invalidated_by_doc_change');
+                    expect(publishSpyResults[0].stage).toBe('after_apply');
+                    expect((ctrl as any).pendingCyclePublishedChanges).toBe(true); // contabilização adquirida!
+                    expect((ctrl as any).lastPublishedLayoutSignature).toBe(expectedSig);
+                    expect((ctrl as any).publicationInvalidationsInAttempt).toBe(1);
+                    expect(stableEvents.length).toBe(0);
+
+                    if ((ctrl as any).renderTimeout) {
+                        clearTimeout((ctrl as any).renderTimeout);
+                        (ctrl as any).renderTimeout = null;
+                    }
+                    const docAfterAppend = ed.state.doc;
+                    // Passe de recuperação: decorações remapeadas já coincidem exatamente -> changed=false, sem nova instalação!
+                    (ctrl as any).performLayout();
+
+                    expect(publishSpyResults.length).toBe(1); // nenhuma segunda instalação!
+                    expect((ctrl as any).revision).toBe(revBefore + 1); // contabilizou a publicação processada e remapeada!
+                    expect((ctrl as any).pendingCyclePublishedChanges).toBe(false);
+                    expect(stableEvents.length).toBe(1);
+                    expect(stableEvents[0].docRef).toBe(docAfterAppend);
+                    expect(stableEvents[0].snap.revision).toBe(revBefore + 1);
+
+                    const waiterSnap = await waiterPromise;
+                    expect(waiterSnap.revision).toBe(revBefore + 1);
+                } finally {
+                    ed.view.coordsAtPos = origCoords;
+                    cleanup();
+                }
+            }
+
+            // ── CASO 4: terminalidade contratual sob interrupções repetidas em before_dispatch (MAX_CONVERGENCE_PASSES) ──
+            {
+                const { ed, ctrl, cleanup } = setupControlledEditor();
+                const viewAny = ed.view as any;
+                const origHasFocus = viewAny.hasFocus;
+                const origPendingRecords = viewAny.domObserver.pendingRecords.bind(viewAny.domObserver);
+                const origForceFlush = viewAny.domObserver.forceFlush.bind(viewAny.domObserver);
+                const origCoords = ed.view.coordsAtPos.bind(ed.view);
+                try {
+                    ed.view.coordsAtPos = ((pos: number) => {
+                        const secondStart = ed.state.doc.child(0).nodeSize;
+                        const top = pos >= secondStart ? 1100 : 120;
+                        return { top, bottom: top + 20, left: 96, right: 200 };
+                    }) as any;
+
+                    viewAny.hasFocus = () => true;
+                    viewAny.domObserver.pendingRecords = () => [];
+                    viewAny.domObserver.forceFlush = (always?: boolean) => {
+                        if (always) {
+                            ed.view.dispatch(ed.state.tr.insertText('x', 1));
+                        }
+                        return origForceFlush(always);
+                    };
+
+                    for (let attempt = 1; attempt <= 5; attempt++) {
+                        if ((ctrl as any).renderTimeout) {
+                            clearTimeout((ctrl as any).renderTimeout);
+                            (ctrl as any).renderTimeout = null;
+                        }
+                        (ctrl as any).performLayout();
+                        expect((ctrl as any).publicationInvalidationsInAttempt).toBe(attempt);
+                    }
+                    expect((ctrl as any).publicationRecoveryExhausted).toBe(true);
+                    expect((ctrl as any).renderTimeout).toBeNull();
+                    // Reagendamento posterior controlado é bloqueado até mudança externa legítima
+                    ctrl.scheduleRender();
+                    expect((ctrl as any).renderTimeout).toBeNull();
+                } finally {
+                    ed.view.coordsAtPos = origCoords;
+                    viewAny.hasFocus = origHasFocus;
+                    viewAny.domObserver.pendingRecords = origPendingRecords;
+                    viewAny.domObserver.forceFlush = origForceFlush;
+                    cleanup();
+                }
             }
         });
     });

@@ -92,6 +92,7 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
     addProseMirrorPlugins() {
         let controller: PaginationController;
         let activePublishAttempt: ActivePublishAttempt | null = null;
+        let isPreDispatchSyncing = false;
 
         return [
             new Plugin<PaginationPluginState>({
@@ -197,7 +198,13 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                 typeof domObserver.forceFlush === 'function' &&
                                 domObserver.pendingRecords().length === 0
                             ) {
-                                domObserver.forceFlush(true);
+                                const prevSyncing = isPreDispatchSyncing;
+                                isPreDispatchSyncing = true;
+                                try {
+                                    domObserver.forceFlush(true);
+                                } finally {
+                                    isPreDispatchSyncing = prevSyncing;
+                                }
                                 if (controller && (controller as any).isDestroyed) {
                                     throw new Error('PaginationDecorationBridge: controller was destroyed during selection sync.');
                                 }
@@ -205,7 +212,8 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                     return {
                                         status: 'invalidated_by_doc_change',
                                         previousDoc: doc,
-                                        currentDoc: v.state.doc
+                                        currentDoc: v.state.doc,
+                                        stage: 'before_dispatch'
                                     };
                                 }
                             }
@@ -269,7 +277,8 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                 return {
                                     status: 'invalidated_by_doc_change',
                                     previousDoc: doc,
-                                    currentDoc: v.state.doc
+                                    currentDoc: v.state.doc,
+                                    stage: 'after_apply'
                                 };
                             }
 
@@ -292,9 +301,10 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
 
                     return {
                         update: (view, prevState) => {
-                            if (activePublishAttempt !== null) {
-                                // Durante dispatch de publicação do próprio controller, o reagendamento
-                                // (com proteção contra loops repetidos) é controlado por PaginationController.
+                            if (activePublishAttempt !== null || isPreDispatchSyncing) {
+                                // Durante sincronização pré-dispatch ou dispatch de publicação do próprio controller,
+                                // o reagendamento e o limite de invalidações (MAX_CONVERGENCE_PASSES) são controlados
+                                // exclusivamente por PaginationController.
                                 return;
                             }
                             const state = view.state;
