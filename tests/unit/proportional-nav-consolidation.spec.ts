@@ -349,6 +349,25 @@ describe('Candidata consolidada — trabalho proporcional, textProbe, cedência 
             editor.view.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, 2)));
             expect(PaginationPluginKey.getState(editor.state)?.lastDirtyPos).toBe(secondStart);
 
+            // Após edição absorvida no início do doc (sem replaceDecorations), uma edição posterior
+            // no final do doc não pode herdar o lastDirtyPos obsoleto do início
+            editor.view.dispatch(editor.state.tr.insertText('X', 2));
+            expect(PaginationPluginKey.getState(editor.state)?.lastDirtyPos).toBe(2);
+            const latePos = editor.state.doc.content.size - 1;
+            const reportedDirty: number[] = [];
+            const origNotify = controller.notifyExternalDocumentChange.bind(controller);
+            controller.notifyExternalDocumentChange = (dp?: number, ff?: boolean) => {
+                reportedDirty.push(dp ?? -1);
+                return origNotify(dp, ff);
+            };
+            try {
+                editor.view.dispatch(editor.state.tr.insertText('Y', latePos));
+                expect(reportedDirty).toEqual([latePos]);
+                expect(PaginationPluginKey.getState(editor.state)?.lastDirtyPos).toBe(latePos);
+            } finally {
+                controller.notifyExternalDocumentChange = origNotify;
+            }
+
             // Cancelamento atômico de pendingRafId + token de ciclo
             const prevToken = (controller as any).activeCycleToken;
             (controller as any).isCalculating = true;

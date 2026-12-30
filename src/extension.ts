@@ -93,6 +93,7 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
         let controller: PaginationController;
         let activePublishAttempt: ActivePublishAttempt | null = null;
         let isPreDispatchSyncing = false;
+        let pendingUpdateDirtyPos: number | null = null;
 
         return [
             new Plugin<PaginationPluginState>({
@@ -119,6 +120,7 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                             if (activePublishAttempt && meta.token !== undefined && meta.token === activePublishAttempt.token) {
                                 activePublishAttempt.appliedOnTargetDoc = true;
                             }
+                            pendingUpdateDirtyPos = null;
                             return {
                                 decorations: meta.decorations,
                                 settingsChanged,
@@ -132,7 +134,8 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                         let lastDirtyPos: number | null = pluginState.lastDirtyPos ?? null;
                         if (tr.docChanged) {
                             const trDirty = computeTransactionMinDirtyPos(tr);
-                            lastDirtyPos = lastDirtyPos === null ? trDirty : Math.min(lastDirtyPos, trDirty);
+                            pendingUpdateDirtyPos = pendingUpdateDirtyPos === null ? trDirty : Math.min(pendingUpdateDirtyPos, trDirty);
+                            lastDirtyPos = pendingUpdateDirtyPos;
                         }
                         if (
                             activePublishAttempt &&
@@ -305,6 +308,7 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                 // Durante sincronização pré-dispatch ou dispatch de publicação do próprio controller,
                                 // o reagendamento e o limite de invalidações (MAX_CONVERGENCE_PASSES) são controlados
                                 // exclusivamente por PaginationController.
+                                pendingUpdateDirtyPos = null;
                                 return;
                             }
                             const state = view.state;
@@ -315,9 +319,13 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                             );
                             if (docChanged || pluginState?.settingsChanged) {
                                 const forceFull = Boolean(pluginState?.settingsChanged);
+                                const batchDirty = pendingUpdateDirtyPos;
+                                pendingUpdateDirtyPos = null;
                                 const dirtyPos = forceFull
                                     ? 0
-                                    : (typeof pluginState?.lastDirtyPos === 'number' ? pluginState.lastDirtyPos : 0);
+                                    : (typeof batchDirty === 'number'
+                                          ? batchDirty
+                                          : (typeof pluginState?.lastDirtyPos === 'number' ? pluginState.lastDirtyPos : 0));
                                 controller.notifyExternalDocumentChange(dirtyPos, forceFull);
                             }
                         },
