@@ -3,7 +3,10 @@ import { Extension } from '@tiptap/core';
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
 import { DecorationSet, EditorView } from '@tiptap/pm/view';
 import { PaginationController, PaginationDecorationBridge, PaginationPublicationResult } from './controller';
+import type { DocumentEditTrailEntry, ExternalDocumentChangeInfo } from './prefix-checkpoint';
 import { PaginationOptions } from './types';
+
+const MAX_DOC_EDIT_TRAIL = 32;
 
 interface PaginationPluginState {
     decorations: DecorationSet;
@@ -11,6 +14,9 @@ interface PaginationPluginState {
     lastPublicationToken?: symbol;
     lastPublicationDoc?: any;
     invalidatedByDocChange?: boolean;
+    docEditSeq: number;
+    oldestRetainedSeq: number;
+    txTrail: readonly DocumentEditTrailEntry[];
 }
 
 interface PaginationPublicationPayload {
@@ -68,10 +74,47 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                 state: {
                     init: (): PaginationPluginState => ({
                         decorations: DecorationSet.empty,
-                        settingsChanged: false
+                        settingsChanged: false,
+                        docEditSeq: 0,
+                        oldestRetainedSeq: 1,
+                        txTrail: [],
                     }),
                     apply: (tr, pluginState): PaginationPluginState => {
                         const settingsChanged = Boolean(tr.getMeta('paginationSettingsChanged'));
+                        let docEditSeq = pluginState.docEditSeq;
+                        let oldestRetainedSeq = pluginState.oldestRetainedSeq;
+                        let txTrail = pluginState.txTrail;
+
+                        if (tr.docChanged) {
+                            let minNew = Infinity;
+                            for (let s = 0; s < tr.steps.length; s++) {
+                                tr.steps[s].getMap().forEach((_os, _oe, newStart) => {
+                                    if (newStart < minNew) minNew = newStart;
+                                });
+                            }
+                            if (Number.isFinite(minNew)) {
+                                docEditSeq += 1;
+                                const entry: DocumentEditTrailEntry = {
+                                    seq: docEditSeq,
+                                    minNew,
+                                    mapping: tr.mapping,
+                                };
+                                const nextTrail = txTrail.length >= MAX_DOC_EDIT_TRAIL
+                                    ? [...txTrail.slice(txTrail.length - (MAX_DOC_EDIT_TRAIL - 1)), entry]
+                                    : [...txTrail, entry];
+                                oldestRetainedSeq = nextTrail[0].seq;
+                                txTrail = nextTrail;
+                            } else {
+                                docEditSeq += 1;
+                                txTrail = [];
+                                oldestRetainedSeq = docEditSeq + 1;
+                            }
+                        } else if (settingsChanged) {
+                            docEditSeq += 1;
+                            txTrail = [];
+                            oldestRetainedSeq = docEditSeq + 1;
+                        }
+
                         const meta = tr.getMeta(PaginationPluginKey);
                         if (meta !== undefined) {
                             if (
@@ -92,7 +135,10 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                 settingsChanged,
                                 lastPublicationToken: meta.token,
                                 lastPublicationDoc: tr.doc,
-                                invalidatedByDocChange: false
+                                invalidatedByDocChange: false,
+                                docEditSeq,
+                                oldestRetainedSeq,
+                                txTrail,
                             };
                         }
                         const mappedDecorations = pluginState.decorations.map(tr.mapping, tr.doc);
@@ -109,7 +155,10 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                     settingsChanged,
                                     lastPublicationToken: pluginState.lastPublicationToken,
                                     lastPublicationDoc: pluginState.lastPublicationDoc,
-                                    invalidatedByDocChange: true
+                                    invalidatedByDocChange: true,
+                                    docEditSeq,
+                                    oldestRetainedSeq,
+                                    txTrail,
                                 };
                             }
                             return {
@@ -117,12 +166,18 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                 settingsChanged,
                                 lastPublicationToken: pluginState.lastPublicationToken,
                                 lastPublicationDoc: pluginState.lastPublicationDoc,
-                                invalidatedByDocChange: pluginState.invalidatedByDocChange
+                                invalidatedByDocChange: pluginState.invalidatedByDocChange,
+                                docEditSeq,
+                                oldestRetainedSeq,
+                                txTrail,
                             };
                         }
                         return {
                             decorations: mappedDecorations,
-                            settingsChanged
+                            settingsChanged,
+                            docEditSeq,
+                            oldestRetainedSeq,
+                            txTrail,
                         };
                     }
                 },
@@ -240,7 +295,16 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                 !state.doc.eq(prevState.doc)
                             );
                             if (docChanged || pluginState?.settingsChanged) {
-                                controller.notifyExternalDocumentChange();
+                                const changeInfo: ExternalDocumentChangeInfo | undefined = pluginState
+                                    ? {
+                                        docChanged,
+                                        settingsChanged: Boolean(pluginState.settingsChanged),
+                                        docEditSeq: pluginState.docEditSeq,
+                                        oldestRetainedSeq: pluginState.oldestRetainedSeq,
+                                        txTrail: pluginState.txTrail,
+                                    }
+                                    : undefined;
+                                controller.notifyExternalDocumentChange(changeInfo);
                             }
                         },
                         destroy: () => {

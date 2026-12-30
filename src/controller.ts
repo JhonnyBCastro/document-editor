@@ -34,6 +34,17 @@ import {
     TabularBreakPlan,
     TabularCoordinator,
 } from './tabular-coordinator';
+import {
+    buildDecorationsWithConservedReuse,
+    cloneBreakDecision,
+    computeFullLayoutSignature,
+    computePageStyleSignature,
+    resolveUpperProtectedBlockBounds,
+    selectValidPrefixCheckpoint,
+    type ExternalDocumentChangeInfo,
+    type PrefixCheckpoint,
+    type SettledPrefixStore,
+} from './prefix-checkpoint';
 
 export type PaginationPublicationResult =
     | { status: 'installed' }
@@ -287,6 +298,15 @@ export class PaginationController {
     private cellOriginalBorderCache = new WeakMap<HTMLElement, CachedCellBorder>();
     private prevFragmentedCellSignature: string = '';
     private readonly tabularCoordinator = new TabularCoordinator();
+    private settledPrefixStore: SettledPrefixStore | null = null;
+    private pendingExternalChangeInfo: ExternalDocumentChangeInfo | null = null;
+    private allowPrefixCheckpointResume: boolean = false;
+    private lastPublishedPageSignature: string = '';
+    private externalStyleDrift: boolean = false;
+    private styleObserver: MutationObserver | null = null;
+    private yieldResumeTimeout: any = null;
+    private preserveCheckpointsOnNextSchedule: boolean = false;
+    private activeConvergencePassesExecuted: number = 0;
 
     constructor(view: EditorView, layout: LayoutConfig, onLayoutStable?: (snapshot: LayoutSnapshot) => void, manualBreakNodeName: string = 'pageBreak', visualMode: PaginationVisualMode = 'composed', decorationBridge?: PaginationDecorationBridge) {
         if (visualMode !== 'composed') {
@@ -298,6 +318,34 @@ export class PaginationController {
         this.onLayoutStable = onLayoutStable;
         this.manualBreakNodeName = manualBreakNodeName;
         this.decorationBridge = decorationBridge;
+
+        if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
+            this.styleObserver = new MutationObserver((muts) => {
+                for (let i = 0; i < muts.length; i++) {
+                    const m = muts[i];
+                    if (m.type === 'attributes' && m.target === this.view.dom) {
+                        this.externalStyleDrift = true;
+                        this.settledPrefixStore = null;
+                        break;
+                    }
+                    if (document.head && (m.target === document.head || document.head.contains(m.target))) {
+                        this.externalStyleDrift = true;
+                        this.settledPrefixStore = null;
+                        break;
+                    }
+                }
+            });
+            try {
+                if (this.view?.dom) {
+                    this.styleObserver.observe(this.view.dom, { attributes: true, attributeFilter: ['style'] });
+                }
+                if (document.head) {
+                    this.styleObserver.observe(document.head, { childList: true, subtree: true, characterData: true });
+                }
+            } catch {
+                // Ignora caso ambiente de teste use view/dom sintético sem Node real
+            }
+        }
     }
 
     public getLayout(): LayoutConfig {
@@ -323,9 +371,34 @@ export class PaginationController {
     public setLayout(layout: LayoutConfig) {
         this.layout = layout;
         if (this.isDestroyed) return;
+        this.invalidatePrefixCheckpoints();
+        this.cancelYieldedConvergenceCycle();
         this.publicationInvalidationsInAttempt = 0;
         this.publicationRecoveryExhausted = false;
         this.scheduleRender();
+    }
+
+    private invalidatePrefixCheckpoints(): void {
+        this.settledPrefixStore = null;
+        this.pendingExternalChangeInfo = null;
+        this.allowPrefixCheckpointResume = false;
+        this.preserveCheckpointsOnNextSchedule = false;
+    }
+
+    private cancelYieldedConvergenceCycle(): void {
+        if (this.yieldResumeTimeout) {
+            clearTimeout(this.yieldResumeTimeout);
+            this.yieldResumeTimeout = null;
+            if (this.inConvergenceCycle && !this.isDestroyed) {
+                this.setInternalConvergenceState(false, false, this.activeConvergencePassesExecuted);
+            }
+            this.inConvergenceCycle = false;
+            this.isFinalConvergencePass = false;
+            this.deferStableIfChanged = false;
+            this.currentCyclePasses = 0;
+            this.activeConvergencePassesExecuted = 0;
+            this.isCalculating = false;
+        }
     }
 
     /**
@@ -354,14 +427,29 @@ export class PaginationController {
         return this.getActiveDecorations();
     }
 
-    public notifyExternalDocumentChange() {
+    public notifyExternalDocumentChange(changeInfo?: ExternalDocumentChangeInfo) {
         if (this.isDestroyed) return;
+        this.cancelYieldedConvergenceCycle();
         this.publicationInvalidationsInAttempt = 0;
         this.publicationRecoveryExhausted = false;
+
+        if (changeInfo && changeInfo.docChanged && !changeInfo.settingsChanged && this.settledPrefixStore !== null) {
+            this.pendingExternalChangeInfo = changeInfo;
+            this.allowPrefixCheckpointResume = true;
+            this.preserveCheckpointsOnNextSchedule = true;
+            this.scheduleRender();
+            return;
+        }
+
+        this.invalidatePrefixCheckpoints();
         this.scheduleRender();
     }
 
     public scheduleRender() {
+        if (!this.preserveCheckpointsOnNextSchedule) {
+            this.invalidatePrefixCheckpoints();
+        }
+        this.preserveCheckpointsOnNextSchedule = false;
         if (this.isDestroyed || this.publicationRecoveryExhausted) return;
         if (this.renderTimeout) clearTimeout(this.renderTimeout);
         this.renderTimeout = setTimeout(() => {
@@ -377,6 +465,15 @@ export class PaginationController {
             clearTimeout(this.renderTimeout);
             this.renderTimeout = null;
         }
+        if (this.yieldResumeTimeout) {
+            clearTimeout(this.yieldResumeTimeout);
+            this.yieldResumeTimeout = null;
+        }
+        if (this.styleObserver) {
+            this.styleObserver.disconnect();
+            this.styleObserver = null;
+        }
+        this.invalidatePrefixCheckpoints();
         this.pendingCyclePublishedChanges = false;
         this.publicationInvalidationsInAttempt = 0;
         this.publicationRecoveryExhausted = false;
@@ -392,6 +489,77 @@ export class PaginationController {
         });
     }
 
+    private finalizeConvergenceCycle(converged: boolean, aborted: boolean, passesExecuted: number): void {
+        if (!this.isDestroyed) {
+            this.setInternalConvergenceState(converged, aborted, passesExecuted);
+        }
+        this.inConvergenceCycle = false;
+        this.isFinalConvergencePass = false;
+        this.deferStableIfChanged = false;
+        this.currentCyclePasses = 0;
+        this.activeConvergencePassesExecuted = 0;
+        this.isCalculating = false;
+
+        const __t = (globalThis as any).__icaTelemetry;
+        if (__t && __t.active && Array.isArray(__t.cycles)) {
+            __t.cycles.push({
+                stage: __t.stage || 'unknown',
+                finishedAtMs: performance.now(),
+                passesExecuted,
+                converged,
+                aborted,
+            });
+        }
+    }
+
+    private executeConvergenceCycleFrom(startPassIdx: number, maxPasses: number, cycleStartMs: number): void {
+        let passesExecuted = this.activeConvergencePassesExecuted;
+        let converged = false;
+        let aborted = false;
+        try {
+            for (let pass = startPassIdx; pass < maxPasses; pass++) {
+                passesExecuted = pass + 1;
+                this.activeConvergencePassesExecuted = passesExecuted;
+                this.currentCyclePasses = passesExecuted;
+                this.lastPassOutcome = 'aborted';
+                this.isFinalConvergencePass = pass === maxPasses - 1;
+                this.deferStableIfChanged = !this.isFinalConvergencePass;
+                this.performLayout();
+                if (this.isDestroyed || this.lastPassOutcome === 'aborted') {
+                    aborted = true;
+                    break;
+                }
+                if (this.lastPassOutcome === 'unchanged') {
+                    converged = true;
+                    break;
+                }
+                const curDocSize = this.view?.state?.doc?.content?.size ?? 0;
+                const elapsedMs = performance.now() - cycleStartMs;
+                if (pass + 1 < maxPasses && curDocSize > 20000 && elapsedMs >= 12) {
+                    const __tY = (globalThis as any).__icaTelemetry;
+                    if (__tY && __tY.active) {
+                        __tY.yieldCount = (__tY.yieldCount || 0) + 1;
+                    }
+                    this.yieldResumeTimeout = setTimeout(() => {
+                        this.yieldResumeTimeout = null;
+                        if (this.isDestroyed || !this.view || this.publicationRecoveryExhausted) {
+                            this.finalizeConvergenceCycle(false, true, this.activeConvergencePassesExecuted);
+                            return;
+                        }
+                        this.executeConvergenceCycleFrom(pass + 1, maxPasses, cycleStartMs);
+                    }, 0);
+                    return;
+                }
+            }
+        } catch (cycleError) {
+            aborted = true;
+            this.finalizeConvergenceCycle(false, true, passesExecuted);
+            console.error("Error in PaginationController:", cycleError);
+            return;
+        }
+        this.finalizeConvergenceCycle(converged, aborted, passesExecuted);
+    }
+
     private renderVirtualPages() {
         if (this.isDestroyed || !this.view || this.isCalculating || this.publicationRecoveryExhausted) return;
         this.isCalculating = true;
@@ -400,6 +568,9 @@ export class PaginationController {
             document.fonts.ready.then(() => {
                 if (this.isDestroyed || this.publicationRecoveryExhausted) return;
                 this.isCalculating = false;
+                if (this.allowPrefixCheckpointResume) {
+                    this.preserveCheckpointsOnNextSchedule = true;
+                }
                 this.scheduleRender();
             });
             return;
@@ -410,52 +581,9 @@ export class PaginationController {
                 this.isCalculating = false;
                 return;
             }
-            try {
-                // Em transição estrutural ou remoção de widgets obsoletos no DOM, múltiplos passes
-                // convergem o layout antes de emitir onLayoutStable / resolver whenLayoutStable.
-                const maxPasses = MAX_CONVERGENCE_PASSES;
-                this.inConvergenceCycle = true;
-                let passesExecuted = 0;
-                let converged = false;
-                let aborted = false;
-                try {
-                    for (let pass = 0; pass < maxPasses; pass++) {
-                        passesExecuted = pass + 1;
-                        this.currentCyclePasses = passesExecuted;
-                        this.lastPassOutcome = 'aborted';
-                        this.isFinalConvergencePass = pass === maxPasses - 1;
-                        this.deferStableIfChanged = !this.isFinalConvergencePass;
-                        this.performLayout();
-                        if (this.isDestroyed) {
-                            aborted = true;
-                            break;
-                        }
-                        if (this.lastPassOutcome === 'aborted') {
-                            aborted = true;
-                            break;
-                        }
-                        if (this.lastPassOutcome === 'unchanged') {
-                            converged = true;
-                            break;
-                        }
-                    }
-                } catch (cycleError) {
-                    aborted = true;
-                    throw cycleError;
-                } finally {
-                    if (!this.isDestroyed) {
-                        this.setInternalConvergenceState(converged, aborted, passesExecuted);
-                    }
-                    this.inConvergenceCycle = false;
-                    this.isFinalConvergencePass = false;
-                    this.deferStableIfChanged = false;
-                    this.currentCyclePasses = 0;
-                }
-            } catch (e) {
-                console.error("Error in PaginationController:", e);
-            } finally {
-                this.isCalculating = false;
-            }
+            this.inConvergenceCycle = true;
+            this.activeConvergencePassesExecuted = 0;
+            this.executeConvergenceCycleFrom(0, MAX_CONVERGENCE_PASSES, performance.now());
         });
     }
 
@@ -728,6 +856,9 @@ export class PaginationController {
     private performLayout() {
         this.lastPassOutcome = 'aborted';
         if (this.isDestroyed) return;
+        const __t = (globalThis as any).__icaTelemetry;
+        const __tOn = Boolean(__t && __t.active);
+        const __tPerformStart = __tOn ? performance.now() : 0;
         const { height, marginTop, marginBottom, pageGap } = this.layout.page;
         if (
             typeof height !== 'number' || !Number.isFinite(height) ||
@@ -798,6 +929,47 @@ export class PaginationController {
             initialTargetNeutralY,
         });
 
+        let resumedFromCheckpoint: PrefixCheckpoint | null = null;
+        let checkpointSelectionReason = 'not_requested';
+        let checkpointMinDirtyPos: number | null = null;
+        let tCheckpointSelectMs = 0;
+        const fullLayoutSig = computeFullLayoutSignature(this.layout, this.visualMode);
+        const pageStyleSig = computePageStyleSignature(this.layout, this.visualMode);
+        const fontsStatus = typeof document !== 'undefined' && document.fonts ? document.fonts.status : 'loaded';
+        const fontsCount = typeof document !== 'undefined' && document.fonts ? document.fonts.size : 0;
+        const dpr = typeof window !== 'undefined' && typeof window.devicePixelRatio === 'number' ? window.devicePixelRatio : 1;
+
+        if (this.allowPrefixCheckpointResume && this.settledPrefixStore) {
+            const tSel0 = performance.now();
+            const sel = selectValidPrefixCheckpoint({
+                store: this.settledPrefixStore,
+                doc: initialDoc,
+                changeInfo: this.pendingExternalChangeInfo,
+                fullLayoutSignature: fullLayoutSig,
+                editorWidth: editorRect.width,
+                fontsStatus,
+                fontsCount,
+                dpr,
+                currentStructural,
+                externalStyleDrift: this.externalStyleDrift,
+            });
+            tCheckpointSelectMs = performance.now() - tSel0;
+            resumedFromCheckpoint = sel.checkpoint;
+            checkpointSelectionReason = sel.reason;
+            checkpointMinDirtyPos = sel.minDirtyPos;
+        } else if (!this.allowPrefixCheckpointResume) {
+            checkpointSelectionReason = 'ordinary_full_pass';
+        } else {
+            checkpointSelectionReason = 'no_settled_store';
+        }
+
+        if (resumedFromCheckpoint) {
+            for (let bi = 0; bi < resumedFromCheckpoint.prefixBreaks.length; bi++) {
+                ctx.breaks.push(cloneBreakDecision(resumedFromCheckpoint.prefixBreaks[bi]));
+            }
+            ctx.targetNeutralY = startY + resumedFromCheckpoint.targetOffsetFromStartY;
+        }
+
         // Acumulador usando a lista validada de decorações já instaladas no DOM
         const getCumulativeDisplacement = (atPos: number): number => {
             const total = ctx.getInstalledDisplacementBefore(atPos);
@@ -813,16 +985,64 @@ export class PaginationController {
 
         const manualBreaks: number[] = [];
         let docHasTables = false;
-        this.view.state.doc.descendants((node, p) => {
-            if (node.type.name === this.manualBreakNodeName) {
-                manualBreaks.push(p);
-            } else if (node.type.name === 'table') {
-                docHasTables = true;
+        if (resumedFromCheckpoint && resumedFromCheckpoint.prefixBlocksEndChildIdx >= 0) {
+            let offset = 0;
+            const startChild = resumedFromCheckpoint.prefixBlocksEndChildIdx + 1;
+            for (let ci = 0; ci < initialDoc.childCount; ci++) {
+                const child = initialDoc.child(ci);
+                if (ci >= startChild) {
+                    if (child.type.name === this.manualBreakNodeName) {
+                        manualBreaks.push(offset);
+                    } else if (child.type.name === 'table') {
+                        docHasTables = true;
+                    } else if (!child.isTextblock) {
+                        child.descendants((node: any, relPos: number) => {
+                            if (node.type.name === this.manualBreakNodeName) {
+                                manualBreaks.push(offset + 1 + relPos);
+                            } else if (node.type.name === 'table') {
+                                docHasTables = true;
+                            }
+                        });
+                    }
+                }
+                offset += child.nodeSize;
             }
-        });
+        } else {
+            this.view.state.doc.descendants((node, p) => {
+                if (node.type.name === this.manualBreakNodeName) {
+                    manualBreaks.push(p);
+                } else if (node.type.name === 'table') {
+                    docHasTables = true;
+                }
+            });
+        }
         let nextManualIdx = 0;
 
-        let pos = 0;
+        let pos = resumedFromCheckpoint ? resumedFromCheckpoint.nextScanPos : 0;
+        let maxTouchedDocPos = resumedFromCheckpoint ? resumedFromCheckpoint.protectedUpperBound : 0;
+        let prefixCheckpointEligible = !docHasTables && manualBreaks.length === 0;
+        const collectedSuffixCheckpoints: Array<{
+            breakIndex: number;
+            decision: BreakDecision;
+            nextScanPos: number;
+            targetOffsetFromStartY: number;
+            protectedUpperBound: number;
+            prefixBlocksEndChildIdx: number;
+        }> = [];
+        let __loopIterCount = 0;
+        let __coordsCallCount = 0;
+        let __visLinesCallCount = 0;
+        let __policyCallCount = 0;
+        let __reusedDecosCount = 0;
+        let __rebuiltDecosCount = 0;
+        let __tCompareEnd = 0;
+        let __tPublishStart = 0;
+        let __tPublishEnd = 0;
+        let __tProjStart = 0;
+        let __tProjEnd = 0;
+        let __tEmitStart = 0;
+        let __tEmitEnd = 0;
+        let __published = false;
         let failsafe = 0;
         let blockedRegionStart = -1;
         let blockedRegionEnd = -1;
@@ -1012,8 +1232,10 @@ export class PaginationController {
             validatePolicyDecision: (d) => validatePolicyDecision(d, docSize),
         };
 
+        const __tLoopStart = __tOn ? performance.now() : 0;
         while (pos < docSize && failsafe < iterationBudget) {
             failsafe++;
+            if (__tOn) __loopIterCount++;
 
             while (nextManualIdx < manualBreaks.length) {
                 const bPos = manualBreaks[nextManualIdx];
@@ -1091,8 +1313,10 @@ export class PaginationController {
             }
 
             const probePos = Math.max(1, pos);
+            if (probePos > maxTouchedDocPos) maxTouchedDocPos = probePos;
             let coordsPos = probePos;
             let coords: CoordsRectLike;
+            if (__tOn) __coordsCallCount++;
             try {
                 coords = this.view.coordsAtPos(probePos) as CoordsRectLike;
             } catch (e) {
@@ -1111,6 +1335,7 @@ export class PaginationController {
             }
 
             if (isDegenerateZeroRect(coords)) {
+                prefixCheckpointEligible = false;
                 const searchMin = Math.max(1, breaks.length > 0 ? breaks[breaks.length - 1].pos + 1 : 1);
                 const searchMax = nextManualPos !== Infinity ? Math.min(docSize, nextManualPos) : docSize;
                 const recovered = this.findEquivalentValidCoords(
@@ -1187,6 +1412,8 @@ export class PaginationController {
                     let exactPos = coordsPos;
                     let exactNeutralY = neutralY;
                     while (exactPos > scanMinFloor) {
+                        if (exactPos > maxTouchedDocPos) maxTouchedDocPos = exactPos;
+                        if (__tOn) __coordsCallCount++;
                         try {
                             const exactCoords = this.view.coordsAtPos(exactPos) as CoordsRectLike;
                             if (typeof exactCoords.top !== 'number' || !Number.isFinite(exactCoords.top)) {
@@ -1217,9 +1444,11 @@ export class PaginationController {
                     // (or the first non-degenerate position in [scanMinFloor, coordsPos]) so exactNeutralY
                     // corresponds to exactPos rather than holding a stale coordinate from scanMinFloor + 1.
                     if (exactPos <= scanMinFloor) {
+                        prefixCheckpointEligible = false;
                         let floorProbePos = Math.max(0, scanMinFloor);
                         let floorMeasured = false;
                         while (floorProbePos <= coordsPos) {
+                            if (__tOn) __coordsCallCount++;
                             try {
                                 const floorCoords = this.view.coordsAtPos(floorProbePos) as CoordsRectLike;
                                 if (typeof floorCoords.top !== 'number' || !Number.isFinite(floorCoords.top)) {
@@ -1325,6 +1554,7 @@ export class PaginationController {
                 }
 
                 if (insideTableAtDepth > 0) {
+                    prefixCheckpointEligible = false;
                     const tablePos = exactRes.before(insideTableAtDepth);
                     const tableNode = exactRes.node(insideTableAtDepth);
                     const boundary = resolveTableStructuralPosition(this.view.state.doc, tablePos, tableNode, resolvedExactPos);
@@ -1448,10 +1678,18 @@ export class PaginationController {
                     }
 
                     const candidateBlockEnd = blockStart + node.nodeSize - 2;
+                    if (exactRes.depth > 0) {
+                        const bAfter = exactRes.after(exactRes.depth);
+                        if (bAfter > maxTouchedDocPos) maxTouchedDocPos = bAfter;
+                    }
+                    if (hasHeadingBefore || blockStart <= currentLastBreakPos || !isParagraph) {
+                        prefixCheckpointEligible = false;
+                    }
 
                     if (dom && dom.nodeType === 1 && node.isTextblock) {
                         lines = visualLinesCache.get(dom) || [];
                         if (lines.length === 0 && !visualLinesCache.has(dom)) {
+                            if (__tOn) __visLinesCallCount++;
                             const visualLines = getVisualLines(dom);
                             lines = visualLines.map(l => {
                                 const unionRect = new DOMRect(
@@ -1467,6 +1705,8 @@ export class PaginationController {
 
                         const exactProbePos = Math.max(1, exactPosForLinear);
                         let exactMeasuredPos = exactProbePos;
+                        if (exactProbePos > maxTouchedDocPos) maxTouchedDocPos = exactProbePos;
+                        if (__tOn) __coordsCallCount++;
                         let exactCoords = this.view.coordsAtPos(exactProbePos) as CoordsRectLike;
                         if (typeof exactCoords.top !== 'number' || !Number.isFinite(exactCoords.top)) {
                             console.error(`PaginationController: exactCoords.top não-finito em exactPos=${exactProbePos}. Abortando.`);
@@ -1588,9 +1828,11 @@ export class PaginationController {
                 }
 
                 let decision: BreakDecision;
+                if (__tOn) __policyCallCount++;
                 if (candidate.kind === 'linear') {
                     decision = evaluateLinearPolicies(candidate, this.view, this.layout);
                 } else {
+                    prefixCheckpointEligible = false;
                     decision = evaluateTablePolicies(candidate, this.view, this.layout);
                 }
 
@@ -1654,6 +1896,7 @@ export class PaginationController {
                 // ── Regra de Progresso (RET-02: compatibilidade estrita posição <-> renderer) ──
                 const { isStale, lastBreakPos } = checkProgressRule(decision, breaks);
                 if (isStale) {
+                    prefixCheckpointEligible = false;
                     if (candidate.kind === 'table') {
                         const recoveryRes = this.tabularCoordinator.resolveStaleTableRecovery(
                             ctx,
@@ -1814,6 +2057,8 @@ export class PaginationController {
                 }
 
                 const beforeProbePos = Math.max(1, decision.pos);
+                if (beforeProbePos > maxTouchedDocPos) maxTouchedDocPos = beforeProbePos;
+                if (__tOn) __coordsCallCount++;
                 let coordsBefore: CoordsRectLike = this.view.coordsAtPos(beforeProbePos) as CoordsRectLike;
                 let measuredBeforePos = beforeProbePos;
                 const isTableStartTransport = decision.reasons.includes('table_cell_start_transport');
@@ -2029,11 +2274,30 @@ export class PaginationController {
                 pos = (nextManualPos !== Infinity && decision.pos === nextManualPos)
                     ? Math.min(docSize, nextManualPos)
                     : guardManualStep(decision.pos + 1);
+
+                if (
+                    prefixCheckpointEligible &&
+                    ctx.refusedUnitContinuities.length === 0 &&
+                    ctx.blockedRegions.length === 0 &&
+                    decision.renderer === 'linear-widget' &&
+                    decision.origin !== 'manual'
+                ) {
+                    const bounds = resolveUpperProtectedBlockBounds(initialDoc, maxTouchedDocPos);
+                    collectedSuffixCheckpoints.push({
+                        breakIndex: breaks.length - 1,
+                        decision: cloneBreakDecision(decision),
+                        nextScanPos: pos,
+                        targetOffsetFromStartY: ctx.targetNeutralY - startY,
+                        protectedUpperBound: bounds.protectedUpperBound,
+                        prefixBlocksEndChildIdx: bounds.prefixBlocksEndChildIdx,
+                    });
+                }
                 continue;
             }
 
             pos = advanceSafelyWithoutSkippingManual(pos, SCAN_STRIDE);
         }
+        const __tLoopEnd = __tOn ? performance.now() : 0;
 
         // O laço só termina com pos < docSize se o orçamento de iterações foi esgotado.
         // O resultado (quebras até pos) é publicado, mas explicitamente marcado como incompleto.
@@ -2097,6 +2361,7 @@ export class PaginationController {
         }
 
         ctx.assertMetadataCoherence();
+        __tCompareEnd = __tOn ? performance.now() : 0;
 
         this.lastRowEvaluationState = {
             rowEvaluations: Array.from(ctx.rowEvaluations.values()),
@@ -2123,9 +2388,21 @@ export class PaginationController {
         }
 
         if (changed) {
+            __published = true;
+            __tPublishStart = __tOn ? performance.now() : 0;
             this.prevFragmentedCellSignature = combinedFrameSignature;
+            const reuseAllowed = this.lastPublishedPageSignature === pageStyleSig;
+            const { decorations: breakDecos, reusedCount, rebuiltCount } = buildDecorationsWithConservedReuse({
+                breaks,
+                currentStructural,
+                reuseAllowed,
+                createForBreak: (b) => createDecorationFromDecision(b, this.layout, totalGapSize, this.view.state.doc, this.visualMode),
+            });
+            __reusedDecosCount = reusedCount;
+            __rebuiltDecosCount = rebuiltCount;
+            this.lastPublishedPageSignature = pageStyleSig;
             const decos = [
-                ...breaks.flatMap(b => createDecorationFromDecision(b, this.layout, totalGapSize, this.view.state.doc, this.visualMode)),
+                ...breakDecos,
                 ...cellVisualDecos,
                 ...rowVisualDecos,
             ];
@@ -2143,6 +2420,8 @@ export class PaginationController {
             this.pendingCyclePublishedChanges = true;
 
             if (publicationResult && publicationResult.status === 'invalidated_by_doc_change') {
+                __tPublishEnd = __tOn ? performance.now() : 0;
+                this.invalidatePrefixCheckpoints();
                 this.publicationInvalidationsInAttempt += 1;
                 this.lastPassOutcome = 'aborted';
                 if (this.publicationInvalidationsInAttempt < MAX_CONVERGENCE_PASSES) {
@@ -2155,14 +2434,108 @@ export class PaginationController {
                 }
                 return;
             }
+            __tPublishEnd = __tOn ? performance.now() : 0;
         }
 
         if (this.isDestroyed) {
             return;
         }
 
+        // Preserve settled checkpoints ONLY when convergence completes cleanly with unchanged layout and zero diagnostics.
+        if (!changed && diagnostics.length === 0 && pos >= docSize && collectedSuffixCheckpoints.length + (resumedFromCheckpoint ? resumedFromCheckpoint.prefixBreaks.length : 0) === breaks.length) {
+            const pluginStateAny = this.view.state?.plugins
+                ?.find((p: any) => typeof p.key === 'string' && p.key.startsWith('paginationPlugin'))
+                ?.getState(this.view.state) as any;
+            const currentEditSeq = typeof pluginStateAny?.docEditSeq === 'number' ? pluginStateAny.docEditSeq : 0;
+            const clonedAllBreaks = breaks.map(cloneBreakDecision);
+            const prefixCps: PrefixCheckpoint[] = resumedFromCheckpoint && this.settledPrefixStore
+                ? this.settledPrefixStore.checkpoints
+                    .slice(0, resumedFromCheckpoint.breakIndex + 1)
+                    .map((cp, i) => ({
+                        ...cp,
+                        prefixBreaks: clonedAllBreaks.slice(0, i + 1),
+                    }))
+                : [];
+            const suffixCps: PrefixCheckpoint[] = collectedSuffixCheckpoints.map((sc) => ({
+                ...sc,
+                prefixBreaks: clonedAllBreaks.slice(0, sc.breakIndex + 1),
+            }));
+            const allCps = [...prefixCps, ...suffixCps];
+            if (allCps.length > 0) {
+                this.settledPrefixStore = {
+                    settledDoc: initialDoc,
+                    docSize,
+                    settledEditSeq: currentEditSeq,
+                    fullLayoutSignature: fullLayoutSig,
+                    pageStyleSignature: pageStyleSig,
+                    editorWidth: editorRect.width,
+                    fontsStatus,
+                    fontsCount,
+                    dpr,
+                    checkpoints: allCps,
+                };
+            }
+            this.allowPrefixCheckpointResume = false;
+            this.pendingExternalChangeInfo = null;
+            this.externalStyleDrift = false;
+        } else if (changed && resumedFromCheckpoint) {
+            // If prefix breaks in currentStructural didn't match seeded prefix, disallow resuming on next pass
+            const kLen = resumedFromCheckpoint.breakIndex + 1;
+            const prefixIntact =
+                breaks.length >= kLen &&
+                resumedFromCheckpoint.prefixBreaks.every((pb, idx) => {
+                    const br = breaks[idx];
+                    return br && br.pos === pb.pos && br.effectiveDisplacement === pb.effectiveDisplacement;
+                });
+            if (!prefixIntact) {
+                this.invalidatePrefixCheckpoints();
+            }
+        } else if (!changed) {
+            this.invalidatePrefixCheckpoints();
+        }
+
         this.lastPassOutcome = changed ? 'changed' : 'unchanged';
         if (this.deferStableIfChanged && changed) {
+            if (__tOn && Array.isArray(__t.passes)) {
+                const __tPerformEndDefer = performance.now();
+                __t.passes.push({
+                    stage: __t.stage || 'unknown',
+                    passIndex: __t.passes.length,
+                    startedAtMs: __tPerformStart,
+                    finishedAtMs: __tPerformEndDefer,
+                    deferredStable: true,
+                    changed,
+                    published: __published,
+                    reusedDecorationsCount: __reusedDecosCount,
+                    rebuiltDecorationsCount: __rebuiltDecosCount,
+                    lastPassOutcome: this.lastPassOutcome,
+                    revision: this.revision,
+                    docSize,
+                    breaksCount: breaks.length,
+                    diagnosticsCount: diagnostics.length,
+                    resumedFromCheckpointIdx: resumedFromCheckpoint ? resumedFromCheckpoint.breakIndex : null,
+                    resumeNextPos: resumedFromCheckpoint ? resumedFromCheckpoint.nextScanPos : 0,
+                    protectedUpperBound: resumedFromCheckpoint ? resumedFromCheckpoint.protectedUpperBound : null,
+                    checkpointSelectionReason,
+                    checkpointMinDirtyPos,
+                    checkpointSelectMs: Number(tCheckpointSelectMs.toFixed(4)),
+                    phasesMs: {
+                        totalPerformMs: Number((__tPerformEndDefer - __tPerformStart).toFixed(4)),
+                        checkpointSelectMs: Number(tCheckpointSelectMs.toFixed(4)),
+                        loopMs: Number((__tLoopEnd - __tLoopStart).toFixed(4)),
+                        compareMs: Number((__tCompareEnd - __tLoopEnd).toFixed(4)),
+                        publishMs: __published ? Number((__tPublishEnd - __tPublishStart).toFixed(4)) : 0,
+                        projectionMs: 0,
+                        emitStableMs: 0,
+                    },
+                    counts: {
+                        loopIterations: __loopIterCount,
+                        coordsAtPosCount: __coordsCallCount,
+                        visualLinesCount: __visLinesCallCount,
+                        policyCount: __policyCallCount,
+                    },
+                });
+            }
             return;
         }
 
@@ -2190,6 +2563,7 @@ export class PaginationController {
             this.setInternalConvergenceState(true, false, this.currentCyclePasses || 1);
         }
 
+        __tProjStart = __tOn ? performance.now() : 0;
         const minPostRefusalPages = this.computePostRefusalMinPageCount(
             ctx,
             docSize,
@@ -2199,6 +2573,7 @@ export class PaginationController {
             visualLinesCache
         );
         const projections = calculatePageProjections(breaks, this.layout, minPostRefusalPages);
+        __tProjEnd = __tOn ? performance.now() : 0;
 
         const snapshot: LayoutSnapshot = {
             revision: this.revision,
@@ -2207,6 +2582,7 @@ export class PaginationController {
             diagnostics
         };
 
+        __tEmitStart = __tOn ? performance.now() : 0;
         if (this.onLayoutStable) {
             this.onLayoutStable(snapshot);
         }
@@ -2215,6 +2591,48 @@ export class PaginationController {
         this.stableListeners = [];
         for (const listener of listeners) {
             listener(snapshot);
+        }
+        __tEmitEnd = __tOn ? performance.now() : 0;
+
+        if (__tOn && Array.isArray(__t.passes)) {
+            __t.passes.push({
+                stage: __t.stage || 'unknown',
+                passIndex: __t.passes.length,
+                startedAtMs: __tPerformStart,
+                finishedAtMs: __tEmitEnd,
+                deferredStable: false,
+                changed,
+                published: __published,
+                reusedDecorationsCount: __reusedDecosCount,
+                rebuiltDecorationsCount: __rebuiltDecosCount,
+                lastPassOutcome: this.lastPassOutcome,
+                revision: this.revision,
+                docSize,
+                breaksCount: breaks.length,
+                pagesCount: projections.length,
+                diagnosticsCount: diagnostics.length,
+                resumedFromCheckpointIdx: resumedFromCheckpoint ? resumedFromCheckpoint.breakIndex : null,
+                resumeNextPos: resumedFromCheckpoint ? resumedFromCheckpoint.nextScanPos : 0,
+                protectedUpperBound: resumedFromCheckpoint ? resumedFromCheckpoint.protectedUpperBound : null,
+                checkpointSelectionReason,
+                checkpointMinDirtyPos,
+                checkpointSelectMs: Number(tCheckpointSelectMs.toFixed(4)),
+                phasesMs: {
+                    totalPerformMs: Number((__tEmitEnd - __tPerformStart).toFixed(4)),
+                    checkpointSelectMs: Number(tCheckpointSelectMs.toFixed(4)),
+                    loopMs: Number((__tLoopEnd - __tLoopStart).toFixed(4)),
+                    compareMs: Number((__tCompareEnd - __tLoopEnd).toFixed(4)),
+                    publishMs: __published ? Number((__tPublishEnd - __tPublishStart).toFixed(4)) : 0,
+                    projectionMs: Number((__tProjEnd - __tProjStart).toFixed(4)),
+                    emitStableMs: Number((__tEmitEnd - __tEmitStart).toFixed(4)),
+                },
+                counts: {
+                    loopIterations: __loopIterCount,
+                    coordsAtPosCount: __coordsCallCount,
+                    visualLinesCount: __visLinesCallCount,
+                    policyCount: __policyCallCount,
+                },
+            });
         }
     }
 
