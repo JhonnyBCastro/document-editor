@@ -207,6 +207,11 @@ export class PlanningContext {
 
     public targetNeutralY: number;
     private _contextEpoch = 0;
+    private readonly installedFroms: number[];
+    private readonly installedPrefixDisp: number[];
+    private lastInstalledQueryPos = -1;
+    private lastInstalledQueryIdx = 0;
+    private plannedPrefixDisp: number[] = [0];
 
     constructor(params: {
         installedStructural: readonly any[];
@@ -223,6 +228,19 @@ export class PlanningContext {
         this.totalGapSize = params.totalGapSize;
         this.sheetStride = params.usableHeight + params.totalGapSize;
         this.targetNeutralY = params.initialTargetNeutralY;
+
+        const len = this.installedStructural.length;
+        this.installedFroms = new Array(len);
+        this.installedPrefixDisp = new Array(len + 1);
+        this.installedPrefixDisp[0] = 0;
+        let running = 0;
+        for (let i = 0; i < len; i++) {
+            const d = this.installedStructural[i];
+            this.installedFroms[i] = d.from;
+            const nextTotal = running + d.spec.effectiveDisplacement;
+            running = Number.isFinite(nextTotal) ? nextTotal : Number.NaN;
+            this.installedPrefixDisp[i + 1] = running;
+        }
     }
 
     public get contextEpoch(): number {
@@ -233,33 +251,113 @@ export class PlanningContext {
         return this.breaks.length > 0 ? this.breaks[this.breaks.length - 1].pos : 0;
     }
 
+    /** Semeia prefixo de quebras já validadas no início do passe (reaproveitamento verificado). */
+    public seedPrefixBreaks(decisions: readonly BreakDecision[], nextTargetNeutralY: number): void {
+        this.breaks.length = 0;
+        this.plannedPrefixDisp = [0];
+        let running = 0;
+        for (let i = 0; i < decisions.length; i++) {
+            const b = decisions[i];
+            this.breaks.push(b);
+            running += b.effectiveDisplacement;
+            this.plannedPrefixDisp.push(running);
+        }
+        this.targetNeutralY = nextTargetNeutralY;
+        this._contextEpoch++;
+    }
+
+    /** Retorna o índice da primeira decoração estrutural instalada com `d.from >= atPos`, ou `len`. */
+    public findFirstInstalledIndexAtOrAfter(atPos: number): number {
+        const froms = this.installedFroms;
+        const len = froms.length;
+        if (len === 0 || atPos <= froms[0]) return 0;
+        if (atPos > froms[len - 1]) return len;
+
+        // Caminho rápido monotônico O(1) amortizado em varreduras crescentes
+        if (this.lastInstalledQueryPos !== -1 && atPos >= this.lastInstalledQueryPos) {
+            let idx = this.lastInstalledQueryIdx;
+            if (idx < len && froms[idx] >= atPos && (idx === 0 || froms[idx - 1] < atPos)) {
+                this.lastInstalledQueryPos = atPos;
+                return idx;
+            }
+            if (idx + 1 < len && froms[idx] < atPos && froms[idx + 1] >= atPos) {
+                this.lastInstalledQueryPos = atPos;
+                this.lastInstalledQueryIdx = idx + 1;
+                return idx + 1;
+            }
+            let lo = idx;
+            let hi = len;
+            while (lo < hi) {
+                const mid = (lo + hi) >>> 1;
+                if (froms[mid] < atPos) lo = mid + 1;
+                else hi = mid;
+            }
+            this.lastInstalledQueryPos = atPos;
+            this.lastInstalledQueryIdx = lo;
+            return lo;
+        }
+
+        let lo = 0;
+        let hi = len;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (froms[mid] < atPos) lo = mid + 1;
+            else hi = mid;
+        }
+        this.lastInstalledQueryPos = atPos;
+        this.lastInstalledQueryIdx = lo;
+        return lo;
+    }
+
     /** Deslocamento cumulativo das decorações atualmente instaladas no DOM antes de `atPos` (`d.from < atPos`). */
     public getInstalledDisplacementBefore(atPos: number): number {
-        const len = this.installedStructural.length;
+        const len = this.installedFroms.length;
         if (len === 0) return 0;
-        let total = 0;
-        for (let i = 0; i < len; i++) {
-            const d = this.installedStructural[i];
-            if (d.from >= atPos) break;
-            const disp = d.spec.effectiveDisplacement;
-            const nextTotal = total + disp;
-            if (!Number.isFinite(nextTotal)) {
-                return Number.NaN;
-            }
-            total = nextTotal;
-        }
-        return total;
+        const idx = this.findFirstInstalledIndexAtOrAfter(atPos);
+        return this.installedPrefixDisp[idx];
     }
 
     /** Deslocamento cumulativo planejado no passe atual para quebras aceitas até `atPos`. */
     public getPlannedDisplacementBefore(atPos: number, inclusive = false): number {
+        const len = this.breaks.length;
+        if (len === 0) return 0;
+        if (this.plannedPrefixDisp.length === len + 1) {
+            let lo = 0;
+            let hi = len;
+            if (inclusive) {
+                while (lo < hi) {
+                    const mid = (lo + hi) >>> 1;
+                    if (this.breaks[mid].pos <= atPos) lo = mid + 1;
+                    else hi = mid;
+                }
+            } else {
+                while (lo < hi) {
+                    const mid = (lo + hi) >>> 1;
+                    if (this.breaks[mid].pos < atPos) lo = mid + 1;
+                    else hi = mid;
+                }
+            }
+            return this.plannedPrefixDisp[lo];
+        }
         let total = 0;
-        for (let i = 0; i < this.breaks.length; i++) {
+        for (let i = 0; i < len; i++) {
             const b = this.breaks[i];
             if (inclusive ? b.pos > atPos : b.pos >= atPos) break;
             total += b.effectiveDisplacement;
         }
         return total;
+    }
+
+    private rebuildPlannedPrefixDisp(): void {
+        const len = this.breaks.length;
+        const arr = new Array<number>(len + 1);
+        arr[0] = 0;
+        let running = 0;
+        for (let i = 0; i < len; i++) {
+            running += this.breaks[i].effectiveDisplacement;
+            arr[i + 1] = running;
+        }
+        this.plannedPrefixDisp = arr;
     }
 
     /** Projeta coordenada DOM instalada para a posição em tela resultante das decisões incorporadas neste passe. */
@@ -389,6 +487,8 @@ export class PlanningContext {
     /** Incorpora quebra manual preservando atualização de `targetNeutralY` e época contextual. */
     public incorporateManualBreak(decision: BreakDecision, nextTarget: number): void {
         this.breaks.push(decision);
+        const prev = this.plannedPrefixDisp[this.plannedPrefixDisp.length - 1] ?? 0;
+        this.plannedPrefixDisp.push(prev + decision.effectiveDisplacement);
         this.targetNeutralY = nextTarget;
         this._contextEpoch++;
     }
@@ -425,6 +525,8 @@ export class PlanningContext {
 
         spec.decision.effectiveDisplacement = effectiveDisplacement;
         this.breaks.push(spec.decision);
+        const prevPlanned = this.plannedPrefixDisp[this.plannedPrefixDisp.length - 1] ?? 0;
+        this.plannedPrefixDisp.push(prevPlanned + effectiveDisplacement);
 
         if (spec.tableEntry) {
             const prevEntry = this.tableEntries.get(spec.tableEntry.tablePos);
@@ -591,6 +693,9 @@ export class PlanningContext {
         }
 
         const revertedBreaksCount = beforeCount - this.breaks.length;
+        if (revertedBreaksCount > 0) {
+            this.rebuildPlannedPrefixDisp();
+        }
         if (scope.kind === 'row_intrarow') {
             if (scope.rowPos !== undefined) {
                 const existingEval = this.rowEvaluations.get(scope.rowPos);

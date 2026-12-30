@@ -11,6 +11,37 @@ interface PaginationPluginState {
     lastPublicationToken?: symbol;
     lastPublicationDoc?: any;
     invalidatedByDocChange?: boolean;
+    lastDirtyPos?: number | null;
+}
+
+function computeTransactionMinDirtyPos(tr: any): number {
+    if (!tr || !Array.isArray(tr.steps) || tr.steps.length === 0) {
+        return 0;
+    }
+    let minPos = Infinity;
+    for (let i = 0; i < tr.steps.length; i++) {
+        const step = tr.steps[i];
+        let stepPos: number | null = null;
+        if (step && typeof step.from === 'number' && Number.isFinite(step.from)) {
+            stepPos = step.from;
+        } else if (step && typeof step.pos === 'number' && Number.isFinite(step.pos)) {
+            stepPos = step.pos;
+        }
+        if (stepPos === null) {
+            return 0;
+        }
+        if (stepPos < minPos) {
+            minPos = stepPos;
+        }
+        const map = tr.mapping?.maps?.[i];
+        if (map && typeof map.forEach === 'function') {
+            map.forEach((oldStart: number, _oldEnd: number, newStart: number) => {
+                if (oldStart < minPos) minPos = oldStart;
+                if (newStart < minPos) minPos = newStart;
+            });
+        }
+    }
+    return Number.isFinite(minPos) && minPos >= 0 ? minPos : 0;
 }
 
 interface PaginationPublicationPayload {
@@ -61,6 +92,8 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
     addProseMirrorPlugins() {
         let controller: PaginationController;
         let activePublishAttempt: ActivePublishAttempt | null = null;
+        let isPreDispatchSyncing = false;
+        let pendingUpdateDirtyPos: number | null = null;
 
         return [
             new Plugin<PaginationPluginState>({
@@ -87,15 +120,23 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                             if (activePublishAttempt && meta.token !== undefined && meta.token === activePublishAttempt.token) {
                                 activePublishAttempt.appliedOnTargetDoc = true;
                             }
+                            pendingUpdateDirtyPos = null;
                             return {
                                 decorations: meta.decorations,
                                 settingsChanged,
                                 lastPublicationToken: meta.token,
                                 lastPublicationDoc: tr.doc,
-                                invalidatedByDocChange: false
+                                invalidatedByDocChange: false,
+                                lastDirtyPos: null
                             };
                         }
                         const mappedDecorations = pluginState.decorations.map(tr.mapping, tr.doc);
+                        let lastDirtyPos: number | null = pluginState.lastDirtyPos ?? null;
+                        if (tr.docChanged) {
+                            const trDirty = computeTransactionMinDirtyPos(tr);
+                            pendingUpdateDirtyPos = pendingUpdateDirtyPos === null ? trDirty : Math.min(pendingUpdateDirtyPos, trDirty);
+                            lastDirtyPos = pendingUpdateDirtyPos;
+                        }
                         if (
                             activePublishAttempt &&
                             activePublishAttempt.appliedOnTargetDoc &&
@@ -109,7 +150,8 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                     settingsChanged,
                                     lastPublicationToken: pluginState.lastPublicationToken,
                                     lastPublicationDoc: pluginState.lastPublicationDoc,
-                                    invalidatedByDocChange: true
+                                    invalidatedByDocChange: true,
+                                    lastDirtyPos
                                 };
                             }
                             return {
@@ -117,12 +159,14 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                 settingsChanged,
                                 lastPublicationToken: pluginState.lastPublicationToken,
                                 lastPublicationDoc: pluginState.lastPublicationDoc,
-                                invalidatedByDocChange: pluginState.invalidatedByDocChange
+                                invalidatedByDocChange: pluginState.invalidatedByDocChange,
+                                lastDirtyPos
                             };
                         }
                         return {
                             decorations: mappedDecorations,
-                            settingsChanged
+                            settingsChanged,
+                            lastDirtyPos
                         };
                     }
                 },
@@ -144,6 +188,37 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                             }
                             if (!(set instanceof DecorationSet)) {
                                 throw new Error('PaginationDecorationBridge: decorations must be an instance of DecorationSet.');
+                            }
+                            // Sincroniza eventual movimentação nativa de seleção DOM (ex.: ArrowUp/ArrowDown em cedência)
+                            // antes de publicar decorações, evitando que updateState restaure seleção documental defasada.
+                            const domObserver = (v as any).domObserver;
+                            if (
+                                !v.composing &&
+                                typeof v.hasFocus === 'function' &&
+                                v.hasFocus() &&
+                                domObserver &&
+                                typeof domObserver.pendingRecords === 'function' &&
+                                typeof domObserver.forceFlush === 'function' &&
+                                domObserver.pendingRecords().length === 0
+                            ) {
+                                const prevSyncing = isPreDispatchSyncing;
+                                isPreDispatchSyncing = true;
+                                try {
+                                    domObserver.forceFlush(true);
+                                } finally {
+                                    isPreDispatchSyncing = prevSyncing;
+                                }
+                                if (controller && (controller as any).isDestroyed) {
+                                    throw new Error('PaginationDecorationBridge: controller was destroyed during selection sync.');
+                                }
+                                if (doc !== v.state.doc) {
+                                    return {
+                                        status: 'invalidated_by_doc_change',
+                                        previousDoc: doc,
+                                        currentDoc: v.state.doc,
+                                        stage: 'before_dispatch'
+                                    };
+                                }
                             }
                             const tr = v.state.tr;
                             if (tr.steps && tr.steps.length > 0) {
@@ -205,7 +280,8 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                 return {
                                     status: 'invalidated_by_doc_change',
                                     previousDoc: doc,
-                                    currentDoc: v.state.doc
+                                    currentDoc: v.state.doc,
+                                    stage: 'after_apply'
                                 };
                             }
 
@@ -228,9 +304,11 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
 
                     return {
                         update: (view, prevState) => {
-                            if (activePublishAttempt !== null) {
-                                // Durante dispatch de publicação do próprio controller, o reagendamento
-                                // (com proteção contra loops repetidos) é controlado por PaginationController.
+                            if (activePublishAttempt !== null || isPreDispatchSyncing) {
+                                // Durante sincronização pré-dispatch ou dispatch de publicação do próprio controller,
+                                // o reagendamento e o limite de invalidações (MAX_CONVERGENCE_PASSES) são controlados
+                                // exclusivamente por PaginationController.
+                                pendingUpdateDirtyPos = null;
                                 return;
                             }
                             const state = view.state;
@@ -240,7 +318,15 @@ export const PaginationExtension = Extension.create<PaginationOptions, { control
                                 !state.doc.eq(prevState.doc)
                             );
                             if (docChanged || pluginState?.settingsChanged) {
-                                controller.notifyExternalDocumentChange();
+                                const forceFull = Boolean(pluginState?.settingsChanged);
+                                const batchDirty = pendingUpdateDirtyPos;
+                                pendingUpdateDirtyPos = null;
+                                const dirtyPos = forceFull
+                                    ? 0
+                                    : (typeof batchDirty === 'number'
+                                          ? batchDirty
+                                          : (typeof pluginState?.lastDirtyPos === 'number' ? pluginState.lastDirtyPos : 0));
+                                controller.notifyExternalDocumentChange(dirtyPos, forceFull);
                             }
                         },
                         destroy: () => {

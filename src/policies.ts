@@ -118,7 +118,8 @@ export function getDirectionalCoords(
     direction: 'forward' | 'backward',
     blockStart: number,
     blockEnd: number,
-    rootBlock?: Element
+    rootBlock?: Element,
+    precomputedLeaves?: RenderableLeaf[]
 ): FragmentCoords | null {
     if (pos < blockStart || pos > blockEnd) {
         return null;
@@ -156,7 +157,7 @@ export function getDirectionalCoords(
             return null;
         }
 
-        const leaves = getRenderableLeaves(root);
+        const leaves = precomputedLeaves || getRenderableLeaves(root);
         if (leaves.length === 0) {
             return null;
         }
@@ -336,6 +337,116 @@ export function resolveBlockLinePosition(
     const bStartNum: number = bStart;
     const bEndNum: number = bEnd;
 
+    const rootBlock = candidate.dom;
+    const cachedLeaves = rootBlock ? getRenderableLeaves(rootBlock) : undefined;
+
+    function isTargetLineStart(pos: number): boolean {
+        if (pos < bStartNum || pos > bEndNum) return false;
+        
+        // Requisito A1: fragmento posterior pertence à linha-alvo
+        const forward = getDirectionalCoords(view, pos, 'forward', bStartNum, bEndNum, rootBlock, cachedLeaves);
+        if (!forward || forward.isBlockEnd) return false;
+        const forwardInLine = forward.midY >= lineRect.top - 2 && forward.midY <= lineRect.bottom + 2;
+        if (!forwardInLine) return false;
+
+        // Requisito A2 & A3: fragmento anterior pertence à linha precedente ou é início legítimo de bloco
+        if (pos <= bStartNum) {
+            return true;
+        }
+        if (view.state.doc.textBetween(pos - 1, pos) === '\n') {
+            return true;
+        }
+        const backward = getDirectionalCoords(view, pos, 'backward', bStartNum, bEndNum, rootBlock, cachedLeaves);
+        if (!backward) return false;
+        if (backward.isBlockStart) {
+            return true;
+        }
+
+        if (backward.midY >= lineRect.top - 2) {
+            return false;
+        }
+        if (targetLine > 0 && candidate.lines && candidate.lines[targetLine - 1]) {
+            const prevLine = candidate.lines[targetLine - 1];
+            if (backward.midY < prevLine.top - 2 || backward.midY > prevLine.bottom + 2) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Caminho rápido local (sem hit-testing full-document via view.posAtCoords) sob layout CSS real:
+    // busca binária direta nas folhas de texto do bloco e validação estrita via isTargetLineStart.
+    if (
+        rootBlock &&
+        typeof (rootBlock as HTMLElement).offsetHeight === 'number' &&
+        (rootBlock as HTMLElement).offsetHeight > 0 &&
+        cachedLeaves &&
+        cachedLeaves.length > 0 &&
+        cachedLeaves.every(l => l.isText && l.textNode)
+    ) {
+        try {
+            const prefixLens: number[] = new Array(cachedLeaves.length + 1);
+            prefixLens[0] = 0;
+            for (let i = 0; i < cachedLeaves.length; i++) {
+                prefixLens[i + 1] = prefixLens[i] + cachedLeaves[i].textNode!.length;
+            }
+            const totalChars = prefixLens[cachedLeaves.length];
+            if (totalChars > 0) {
+                const lookupChar = (idx: number): { textNode: Text; offset: number } => {
+                    let loL = 0;
+                    let hiL = cachedLeaves.length - 1;
+                    while (loL < hiL) {
+                        const midL = (loL + hiL) >>> 1;
+                        if (prefixLens[midL + 1] <= idx) loL = midL + 1;
+                        else hiL = midL;
+                    }
+                    return {
+                        textNode: cachedLeaves[loL].textNode!,
+                        offset: idx - prefixLens[loL],
+                    };
+                };
+
+                let lo = 0;
+                let hi = totalChars - 1;
+                let binaryOk = true;
+                while (lo < hi) {
+                    const mid = (lo + hi) >>> 1;
+                    const { textNode, offset } = lookupChar(mid);
+                    const m = measureTextChar(textNode, offset);
+                    if (!m) {
+                        binaryOk = false;
+                        break;
+                    }
+                    if (m.midY < lineRect.top - 2) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if (binaryOk) {
+                    const { textNode, offset } = lookupChar(lo);
+                    const m = measureTextChar(textNode, offset);
+                    if (m && m.midY >= lineRect.top - 2 && m.midY <= lineRect.bottom + 2) {
+                        const candPos = view.posAtDOM(textNode, offset);
+                        if (typeof candPos === 'number' && candPos >= bStartNum && candPos <= bEndNum) {
+                            if (isTargetLineStart(candPos)) {
+                                return candPos;
+                            }
+                            if (candPos > bStartNum && isTargetLineStart(candPos - 1)) {
+                                return candPos - 1;
+                            }
+                            if (candPos < bEndNum && isTargetLineStart(candPos + 1)) {
+                                return candPos + 1;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_) {
+            // Fallback seguro para view.posAtCoords abaixo
+        }
+    }
+
     // Geometria real da linha: consulta no início horizontal da linha visual (+1px)
     // e centralização vertical no span da linha.
     const queryX = lineRect.left + Math.min(2, Math.max(0.5, lineRect.width / 2));
@@ -359,44 +470,8 @@ export function resolveBlockLinePosition(
         return null;
     }
 
-    const rootBlock = candidate.dom;
-
-    function isTargetLineStart(pos: number): boolean {
-        if (pos < bStartNum || pos > bEndNum) return false;
-        
-        // Requisito A1: fragmento posterior pertence à linha-alvo
-        const forward = getDirectionalCoords(view, pos, 'forward', bStartNum, bEndNum, rootBlock);
-        if (!forward || forward.isBlockEnd) return false;
-        const forwardInLine = forward.midY >= lineRect.top - 2 && forward.midY <= lineRect.bottom + 2;
-        if (!forwardInLine) return false;
-
-        // Requisito A2 & A3: fragmento anterior pertence à linha precedente ou é início legítimo de bloco
-        if (pos <= bStartNum) {
-            return true;
-        }
-        if (view.state.doc.textBetween(pos - 1, pos) === '\n') {
-            return true;
-        }
-        const backward = getDirectionalCoords(view, pos, 'backward', bStartNum, bEndNum, rootBlock);
-        if (!backward) return false;
-        if (backward.isBlockStart) {
-            return true;
-        }
-
-        if (backward.midY >= lineRect.top - 2) {
-            return false;
-        }
-        if (targetLine > 0 && candidate.lines && candidate.lines[targetLine - 1]) {
-            const prevLine = candidate.lines[targetLine - 1];
-            if (backward.midY < prevLine.top - 2 || backward.midY > prevLine.bottom + 2) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     try {
-        let fCoords = getDirectionalCoords(view, p, 'forward', bStartNum, bEndNum, rootBlock);
+        let fCoords = getDirectionalCoords(view, p, 'forward', bStartNum, bEndNum, rootBlock, cachedLeaves);
         if (!fCoords) return null;
 
         // Se caiu antes da linha alvo, avança com limite estrito de passos
@@ -406,7 +481,7 @@ export function resolveBlockLinePosition(
             while (p < bEndNum && steps < MAX_FORWARD_STEPS) {
                 p++;
                 steps++;
-                fCoords = getDirectionalCoords(view, p, 'forward', bStartNum, bEndNum, rootBlock);
+                fCoords = getDirectionalCoords(view, p, 'forward', bStartNum, bEndNum, rootBlock, cachedLeaves);
                 if (!fCoords) return null;
                 if (!fCoords.isBlockEnd && fCoords.midY >= lineRect.top - 2) {
                     break;
@@ -424,7 +499,7 @@ export function resolveBlockLinePosition(
             while (p > bStartNum && steps < MAX_BACKWARD_STEPS) {
                 p--;
                 steps++;
-                fCoords = getDirectionalCoords(view, p, 'forward', bStartNum, bEndNum, rootBlock);
+                fCoords = getDirectionalCoords(view, p, 'forward', bStartNum, bEndNum, rootBlock, cachedLeaves);
                 if (!fCoords) return null;
                 if (!fCoords.isBlockEnd && fCoords.midY <= lineRect.bottom + 2) {
                     break;
