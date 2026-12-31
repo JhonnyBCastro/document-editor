@@ -1,30 +1,36 @@
 # Quick Start — Guia de Início Rápido
 
-Este guia apresenta o passo a passo para integrar a paginação visual do `document-editor` em uma aplicação baseada em Vite e TypeScript.
-
-A biblioteca oferece dois caminhos principais de integração:
-1. **[Composição Coordenada V1](#composição-coordenada-v1--quick-start-primário) (Recomendado):** Inicializa e sincroniza automaticamente a área de edição e a apresentação visual por meio da factory `createDocumentEditor`.
-2. **[Composição Manual Avançada](#composição-manual-avançada):** Fornece controle direto sobre o ciclo de vida e a montagem de cada camada para cenários de arquitetura especializada.
-3. **[Módulos Isolados](#módulos-isolados):** Permite utilizar apenas o Core (cálculo) ou apenas a Presentation (desenho).
-
----
+Este guia monta um editor paginado em uma aplicação Vite com TypeScript, usando apenas as entradas públicas do pacote. Comece pela [composição coordenada](#composição-coordenada-v1--quick-start-primário). A [montagem manual](#composição-manual-avançada) e os [módulos isolados](#módulos-isolados) têm receitas próprias.
 
 ## 1. Preparação do Ambiente e Instalação
 
 ### Geração do Pacote Local
 
-A base canônica documental anterior à incorporação do `AUTO-CSS-C01 V1` na branch `main` é `fa199af49d0adabbd15d1a244b919451ff2a4d27` (tree `894f8badd5bd0cb83b3ad2f9c61deae582aad196`, após PR #16, PR #21, PR #19, PR #22 — marco funcional pós-F3 `977f106c2fcf46771f46ae3a40813ddbc24f1297` — e PR #23; na preparação local de `24/11/2026` sobre essa base, a candidata encontrava-se pendente de revisão e integração, registro histórico que não estabelece o estado remoto de versões posteriores). Para gerar o pacote localmente a partir da raiz do repositório:
+Use Git e Node.js 24 com npm, tomando o ambiente do CI como referência. Em uma pasta de trabalho, obtenha o repositório e gere o pacote local:
 
-```bash
+```sh
+git clone https://github.com/JhonnyBCastro/document-editor.git
+cd document-editor
+npm ci
 npm run build
 npm pack
 ```
 
-O comando gerará o arquivo `jhonny_bcastro-document-editor-0.1.0-rc.4.tgz`.
+O manifesto declara `0.1.0-rc.4`, que gera `jhonny_bcastro-document-editor-0.1.0-rc.4.tgz`. Esse arquivo será instalado na aplicação consumidora. A publicação npm permanece suspensa. O [marco funcional descrito](provenance.md#marco-funcional-desta-documentação) e o histórico de tarballs estão em Proveniência.
 
 ### Estrutura da Aplicação Consumidora
 
-Crie um diretório isolado para o projeto consumidor e configure os arquivos fundamentais:
+A partir da raiz do repositório, crie uma pasta irmã para a aplicação e copie o tarball:
+
+```sh
+cd ..
+mkdir document-editor-quickstart
+cp document-editor/jhonny_bcastro-document-editor-0.1.0-rc.4.tgz document-editor-quickstart/
+cd document-editor-quickstart
+mkdir src
+```
+
+Nesta pasta, crie os arquivos a seguir.
 
 `package.json`:
 ```json
@@ -40,25 +46,23 @@ Crie um diretório isolado para o projeto consumidor e configure os arquivos fun
   },
   "dependencies": {
     "@jhonny_bcastro/document-editor": "file:./jhonny_bcastro-document-editor-0.1.0-rc.4.tgz",
-    "@tiptap/core": "3.32.0",
-    "@tiptap/pm": "3.32.0",
-    "@tiptap/starter-kit": "3.32.0"
+    "@tiptap/core": "3.35.0",
+    "@tiptap/pm": "3.35.0",
+    "@tiptap/starter-kit": "3.35.0"
   },
   "devDependencies": {
-    "typescript": "7.0.2",
-    "vite": "8.3.5"
+    "typescript": "5.9.3",
+    "vite": "6.4.5"
   }
 }
 ```
 
-Copie o `.tgz` gerado para a raiz da aplicação consumidora, ao lado de `package.json`, para corresponder ao caminho `file:./jhonny_bcastro-document-editor-0.1.0-rc.4.tgz` acima.
-
-Instale as dependências via:
+Com o tarball ao lado de `package.json`, instale as dependências:
 ```bash
 npm install
 ```
 
-> **Alcance das versões exemplificadas e ambientes ensaiados:** O `package.json` acima preserva a receita histórica de exemplo (`@tiptap/*` `3.32.0`, `typescript` `7.0.2`, `vite` `8.3.5`). Na manutenção pós-F3 (`T1-R2` / PR #22), o consumo externo do tarball `0.1.0-rc.4` (`SHA-256 63da9382...`) foi validado em dois consumidores independentes com instalação congelada por `npm ci`, `typescript@5.9.3` (`strict: true`, `skipLibCheck: false`) e `vite@6.4.5`: um em Tiptap `2.27.3` e outro em Tiptap `3.35.0`. Os `peerDependencies` públicos permanecem `^2.0.0 || ^3.0.0`, sem certificação universal de todas as combinações de versões ou navegadores. Consulte [Desenvolvimento](development.md#ambiente-e-instalação) e [Limitações](limitations.md).
+> **Ambiente de referência.** A receita usa Tiptap 3.35.0, TypeScript 5.9.3 e Vite 6.4.5, versões resolvidas no corte descrito. O percurso coordenado primário foi executado literalmente em um consumidor isolado com Node.js 24.22.3, npm 11.19.1 e Chromium 158.0.8127.88, usando o tarball gerado no corte `a8864424`. O clone da receita acompanha `main`. Para reproduzir a validação registrada, selecione esse commit antes de gerar o pacote. Consulte a [procedência, os resultados e as ressalvas do ensaio](provenance.md#validação-do-quick-start-primário). As verificações anteriores de consumo têm [ambientes e tarballs próprios](provenance.md#validação-do-consumidor-v1--encerramento-de-29102026). O manifesto declara peers Tiptap 2 e 3. A faixa declarada não é uma matriz de combinações verificadas.
 
 ### Configuração TypeScript e Tipos CSS
 
@@ -92,7 +96,7 @@ npm install
 
 ## Composição coordenada V1 — Quick Start primário
 
-A Composição Coordenada V1 (`createDocumentEditor`) é o caminho de consumo primário e recomendado. A factory cria o elemento wrapper interno, atualiza sua altura conforme os snapshots, sincroniza as projeções do Core com a Presentation e normaliza `autofocus` omitido ou `undefined` para `false` (preservando valores explícitos informados pelo consumidor; nos fluxos manuais ou isolados o comportamento padrão do `Editor` não é alterado por essa normalização). Não instala observadores automáticos para mudanças externas de dimensões, CSS ou fontes.
+A composição coordenada cria o Editor a partir das extensões e do conteúdo informados, aplica a geometria inicial e sincroniza as projeções com a Presentation. A [API](api.md#composição-coordenada-opcional) descreve a normalização das opções e o alcance da configuração durante a sessão.
 
 ### HTML (`index.html`)
 
@@ -102,9 +106,11 @@ A Composição Coordenada V1 (`createDocumentEditor`) é o caminho de consumo pr
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Exemplo Coordenado — document-editor</title>
+    <title>Primeiro editor — Document Editor Library</title>
   </head>
   <body>
+    <button id="dispose" type="button">Encerrar editor</button>
+    <p id="layout-status" role="status">Aguardando paginação.</p>
     <div id="document"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
@@ -115,58 +121,43 @@ A Composição Coordenada V1 (`createDocumentEditor`) é o caminho de consumo pr
 
 ```ts
 import StarterKit from '@tiptap/starter-kit';
-import {
-  createDocumentEditor,
-  type DocumentEditorOptions,
-} from '@jhonny_bcastro/document-editor/compose';
+import { createDocumentEditor } from '@jhonny_bcastro/document-editor/compose';
 import '@jhonny_bcastro/document-editor/style.css';
 import '@jhonny_bcastro/document-editor/presentation.css';
-// Opcional na Composição Coordenada: importe o stylesheet do consumidor após os CSS do pacote
-// caso deseje personalizar aparência ou regras pela cascata CSS.
-import './style.css';
 
 const host = document.querySelector<HTMLElement>('#document');
-if (!host) throw new Error('Host #document não encontrado.');
+if (!host) throw new Error('Elemento #document não encontrado.');
 
-const options: DocumentEditorOptions = {
+const status = document.querySelector<HTMLElement>('#layout-status');
+const close = document.querySelector<HTMLButtonElement>('#dispose');
+
+const instance = createDocumentEditor({
   host,
-  extensions: [StarterKit], // Não adicionar PaginationExtension aqui
-  content: '<p>Documento inicial com paginação contínua.</p>',
-  layout: {
-    page: {
-      pageGap: 32, // Espaço entre as folhas decorativas em CSS px
-    },
-  },
-  renderHeader(context, mountPoint) {
-    mountPoint.textContent = 'Cabeçalho Institucional';
-    mountPoint.style.fontSize = '12px';
-    mountPoint.style.color = '#718096';
-  },
-  renderFooter(context, mountPoint) {
-    mountPoint.textContent = `Página ${context.pageIndex + 1} de ${context.totalPages}`;
-    mountPoint.style.fontSize = '12px';
-    mountPoint.style.textAlign = 'right';
-  },
+  extensions: [StarterKit],
+  content: Array.from({ length: 64 }, (_, i) =>
+    `<p>Parágrafo ${i + 1}. Edite este texto para observar a paginação.</p>`
+  ).join(''),
   onLayoutStable(snapshot) {
-    console.log('Publicação recebida. Total de páginas:', snapshot.pages.length);
+    if (status) {
+      status.textContent =
+        `Folhas: ${snapshot.pages.length}. Diagnósticos: ${snapshot.diagnostics.length}.`;
+    }
+    if (snapshot.diagnostics.length) console.warn(snapshot.diagnostics);
   },
-  onError(incident) {
-    console.error('Incidente na composição:', incident);
-  },
-};
+});
 
-const instance = createDocumentEditor(options);
-
-// Exemplo de manipulação programática do conteúdo
-export function replaceContent(html: string) {
-  instance.editor.commands.setContent(html);
-}
-
-// Encerramento ordenado e descarte da instância
-export function dispose() {
+function dispose() {
   instance.destroy();
+  if (close) close.disabled = true;
+  if (status) status.textContent = 'Editor encerrado.';
 }
+
+close?.addEventListener('click', dispose, { once: true });
+window.addEventListener('pagehide', dispose, { once: true });
+if (import.meta.hot) import.meta.hot.dispose(dispose);
 ```
+
+A factory já instala `PaginationExtension`. As duas folhas de estilo do pacote bastam para este exemplo.
 
 ### Comportamento CSS C-01 Nativo (`AUTO-CSS-C01 V1`) e Personalização Opcional
 
@@ -184,25 +175,21 @@ Na integração padrão **não é necessário** declarar manualmente essas regra
 Não existe opção pública de desativação (`autoCSS` ou equivalente). Caso sua aplicação precise sobrescrever alguma dessas propriedades para um editor específico, importe seu stylesheet **após** `@jhonny_bcastro/document-editor/style.css` e utilize seletor escopado ao host (`>= (0,2,0)` para raiz ou `>= (0,2,1)` para `pre`, pois seletores simples `.ProseMirror` de `(0,1,0)` têm especificidade inferior):
 
 ```css
-/* Opcional: sobrescrita pontual pela cascata CSS escopada ao host #document */
+/* src/style.css: sobrescrita opcional, escopada ao host #document */
 #document .ProseMirror {
   white-space: pre-wrap;
 }
 ```
 
-Substituir propriedades que alteram métricas de linha e quebra exige considerar o impacto sobre a geometria medida pelo controlador. A omissão de `@jhonny_bcastro/document-editor/style.css` ou dos seus efeitos equivalentes corresponde ao controle experimental histórico `baseline` (sujeito a `{0,0,0,0}` em espaços colapsados) e não constitui configuração suportada; veja [Limitações](limitations.md) e [API](api.md#geometria-e-montagem).
+Para usar esse exemplo de personalização, crie `src/style.css` e importe `./style.css` após as folhas do pacote. Substituir propriedades que alteram métricas de linha e quebra exige considerar o impacto sobre a geometria medida pelo controlador. A omissão de `@jhonny_bcastro/document-editor/style.css` ou dos seus efeitos equivalentes corresponde ao controle experimental histórico `baseline` (sujeito a `{0,0,0,0}` em espaços colapsados) e não constitui configuração suportada; veja [Limitações](limitations.md) e [API](api.md#geometria-e-montagem).
 
 ### Executar a Aplicação
 
-```bash
-npm run check   # Verifica tipos TypeScript
-npm run build   # Executa build de produção com Vite
-npm run dev     # Inicia o servidor local de desenvolvimento
-```
+Na pasta consumidora, execute `npm run dev` e abra a URL que o Vite indicar. O editor deve mostrar o texto distribuído em mais de uma folha. Edite um parágrafo, acompanhe a próxima disposição no indicador e inspecione a lista de diagnósticos no console quando houver ocorrências. Use **Encerrar editor** para observar o descarte e encerre o servidor com `Ctrl+C`.
 
----
+`npm run check` é a conferência de tipos da aplicação. `npm run build` encadeia essa conferência e o build do consumidor. A [Live Demo](../examples/live-demo/NOTES.md) é outro percurso, voltado a explorar a biblioteca dentro do repositório.
 
-## 3. Presets e Configurações Cotidianas
+## Presets e configurações cotidianas
 
 ### Configuração de Dimensões e Margens (`layout.page`)
 
@@ -250,11 +237,41 @@ Os callbacks `renderHeader` e `renderFooter` recebem o contexto da folha atual e
 - `context.pageIndex`: Índice da página com base zero (`0, 1, 2...`).
 - `context.totalPages`: Total de páginas emitidas no snapshot atual.
 - `context.region`: `'header' | 'footer'`.
-- `context.rect`: Retângulo delimitador reservado para a região (já descontadas as margens da folha).
+- `context.rect`: Retângulo da região reservada, calculado a partir das margens da página. A altura do conteúdo renderizado não altera essa reserva.
 
 > **Atenção:** Os elementos renderizados são puramente visuais (`aria-hidden`). Não injete controles focáveis (inputs, botões navegáveis por tab) nem altere as margens externas do `mountPoint`.
 
 ---
+
+## Preparar uma sessão de impressão
+
+Use o Editor com a extensão de paginação inicializada. O helper prepara temporariamente a disposição e devolve o snapshot e a função de restauração. A aplicação decide se o resultado pode ser usado e coordena a impressão ou a geração de PDF.
+
+```ts
+import {
+  preparePrintSession,
+  type LayoutSnapshot,
+} from '@jhonny_bcastro/document-editor';
+import type { Editor } from '@tiptap/core';
+
+async function imprimirDocumento(
+  editor: Editor,
+  imprimir: (snapshot: LayoutSnapshot) => Promise<void>,
+) {
+  const session = await preparePrintSession(editor);
+  try {
+    if (session.snapshot.diagnostics.length > 0) {
+      console.warn('Examine os diagnósticos antes de imprimir.', session.snapshot.diagnostics);
+      return;
+    }
+    await imprimir(session.snapshot);
+  } finally {
+    await session.restore();
+  }
+}
+```
+
+Passe `instance.editor` na composição coordenada ou seu Editor na montagem manual. A função `imprimir` pertence à aplicação e deve concluir quando for seguro restaurar a disposição de edição. O exemplo adota um critério conservador e interrompe a impressão diante de qualquer diagnóstico. Consulte o [contrato de impressão](api.md#preparação-de-impressão) para o bloqueio de sessão e o efeito sobre o `body`.
 
 ## Composição manual avançada
 

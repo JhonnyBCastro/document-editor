@@ -1,5 +1,50 @@
 # Proveniência
 
+## Marco funcional desta documentação
+
+A revisão documental descreve o código integrado na [PR #44](https://github.com/JhonnyBCastro/document-editor/pull/44), commit `a8864424ac3e59d03784a1c433cc12a37d2666b7`, árvore `e2007b80a2e7167687ac097118935c9c757a5d8c`, sobre `81c2ead1`. Esse identificador fixa a referência funcional, independentemente do commit em que esta revisão editorial for incorporada. A versão declarada continua `0.1.0-rc.4`. Os tarballs históricos mantêm seus próprios cortes e hashes.
+
+A PR integrou por squash o primeiro conjunto seletivo de otimização, avaliado na composição `78c8af06` de árvore idêntica. O [CI da PR](https://github.com/JhonnyBCastro/document-editor/actions/runs/52825021879) pertence ao corte de integração. A distribuição experimental avaliada tem SHA-256 `e3d740f918a642c56af717e33f9bafb387fc78e16205a295a32687281b69016d`. A classificação da realização permanece **Resultado parcial ou misto**, com **82/85** correspondências do manifesto e ressalvas de procedência instrumental. A observação qualitativa de uso tem alcance próprio.
+
+As verificações do conjunto sustentam os casos exercitados de contabilização da publicação, retomada de prefixo, continuidade e contenção na região focal de B120. Permanecem os limites relativos ao custo de certas edições próximas ao início, ao bloqueio síncrono, à fase de tratamento da entrada e à apresentação visual intermediária. A retirada do atalho de sufixo explica a varredura adicional observada nesses casos, sem isolar toda a diferença temporal. [Árvore da composição avaliada](https://github.com/JhonnyBCastro/document-editor/tree/78c8af0620c0eeddd3cf1da45d155f1df3ee5c5d)
+
+A convergência de sufixo no planejamento e a elegibilidade de checkpoints que dela dependam ficaram fora da composição por insuficiência de garantia sobre o trecho herdado. O [estado experimental](https://github.com/JhonnyBCastro/document-editor/tree/f5f7a4bdc42609befb4668d0bcadd6dfb69494c5) preserva a implementação. O modelo geométrico derivado por bloco permanece hipótese. A documentação de uso apresenta as capacidades integradas.
+
+## Validação do Quick Start primário
+
+O [percurso coordenado primário](quick-start.md#composição-coordenada-v1--quick-start-primário) foi executado a partir do repositório em `a8864424ac3e59d03784a1c433cc12a37d2666b7`, árvore `e2007b80a2e7167687ac097118935c9c757a5d8c`. A receita pública acompanha `main`. Para reproduzir este ensaio, selecione esse commit após o clone e antes de preparar as dependências e gerar o pacote.
+
+| Identificação | Registro |
+| --- | --- |
+| Ambiente | Node.js 24.22.3, npm 11.19.1, Tiptap 3.35.0, TypeScript 5.9.3, Vite 6.4.5 e Chromium 158.0.8127.88. |
+| Tarball local | `jhonny_bcastro-document-editor-0.1.0-rc.4.tgz`, SHA-256 `23fef6101cc083556df6fcdb3556f4e81d2885c270a6649ab4d97240b610e6a6`. |
+| Consumidor | Cinco arquivos copiados literalmente do guia. Instalação pelo tarball em aplicação isolada, com integridade conferida no lockfile e **44/44 arquivos instalados** iguais aos do pacote. Checagem TypeScript e build de produção concluídos. |
+| Navegador | No servidor de desenvolvimento, abriu 64 parágrafos em 3 folhas. A edição do primeiro parágrafo produziu nova atualização do indicador, com zero diagnósticos antes e depois. Ao encerrar, Editor e Presentation foram removidos e o servidor foi desligado. |
+
+O reconhecimento se restringe ao percurso primário, ao ambiente e ao tarball acima. O build de produção foi conferido separadamente da observação no navegador. As receitas manual e isoladas, outros navegadores e combinações de dependências, impressão, cobertura geométrica integral e execução do bundle de produção no navegador ficam fora do ensaio.
+
+A primeira tentativa de inspeção falhou no script auxiliar ao resolver o caminho do Chromium, antes de abrir a página. A observação seguinte concluiu com a mesma receita. O único HTTP 404 observado foi o do favicon. O build do consumidor registrou aviso de tamanho de bundle. A instalação registrou avisos sobre scripts e achados da auditoria npm, incluindo um alerta crítico no consumidor. O ensaio foi funcional e o impacto ou a explorabilidade desses achados não foram avaliados.
+
+## Marcos tabulares posteriores à PR 35
+
+| Integração | Recorte atribuído |
+| --- | --- |
+| [PR #36](https://github.com/JhonnyBCastro/document-editor/pull/36) | Resolução posicional focal de linha intermediária em tabela plana multilinha no espécime da ocorrência `379`, detalhada no registro abaixo. |
+| [PR #37](https://github.com/JhonnyBCastro/document-editor/pull/37) | Consolidação das conclusões de avaliação por linha, reutilização de informações no mesmo ciclo sob guardas e estimativa de altura de alcance delimitado. |
+| [PR #38](https://github.com/JhonnyBCastro/document-editor/pull/38) | Reconhecimento de unidade visual vazia com `hardBreak` consecutivos em coordenação plana `1×N`. |
+| [PR #39](https://github.com/JhonnyBCastro/document-editor/pull/39) | Reconhecimento de unidades visuais vazias e `hardBreak` no recorte plano `M×N`, com controles de entrada em linha, retomada e continuidade. |
+| [PR #41](https://github.com/JhonnyBCastro/document-editor/pull/41) | Admissão do recorte textual plano `M×1` no coordenador multilinha e complementação probatória intraparágrafo. |
+| [PR #42](https://github.com/JhonnyBCastro/document-editor/pull/42) | Admissão de `hardBreak` e unidade visual vazia no recorte elegível `M×1`. |
+| [PR #43](https://github.com/JhonnyBCastro/document-editor/pull/43) | Admissão de `hardBreak` e unidade visual vazia no percurso especializado `1×1`, com controles tabulares focais. |
+
+A [matriz de elegibilidade](limitations.md#elegibilidade-tabular) reúne as condições vigentes. Os registros a seguir mantêm o contexto e a suficiência próprios de cada evolução.
+
+## Referências documentais anteriores
+
+A preparação local do contrato CSS C-01 em 24/11/2026 tomou como referência `fa199af49d0adabbd15d1a244b919451ff2a4d27`, árvore `894f8badd5bd0cb83b3ad2f9c61deae582aad196`, sucessora do marco funcional pós-F3 `977f106c` após as PRs #3, #16, #21, #19, #22 e #23. A candidata estava então pendente de revisão e integração. O corte `7d6c06fe`, identificado com a [PR #26](https://github.com/JhonnyBCastro/document-editor/pull/26), serviu de referência documental em 26/11/2026. As aberturas anteriores dos guias remetiam a esses marcos ou ao fechamento da [PR #35](https://github.com/JhonnyBCastro/document-editor/pull/35), identificado por `7419ec67`.
+
+A receita anterior do Quick Start exemplificava Tiptap 3.32.0, TypeScript 7.0.2 e Vite 8.3.5. Esse exemplo histórico é distinto das verificações da PR #22: o tarball identificado naquele registro foi exercitado em consumidores independentes com Tiptap 2.27.3 e 3.35.0, TypeScript 5.9.3 e Vite 6.4.5.
+
 ## Integração focal da resolução posicional tabular — ocorrência `379` (`feat/pos379-table-row-resolution-001`)
 
 - **Base canônica de partida:** `main` em [`7419ec6727278fff6455e926723ece28e70c6bea`](https://github.com/JhonnyBCastro/document-editor/commit/7419ec6727278fff6455e926723ece28e70c6bea) (`HEAD^{tree}: 1b1b6ed2e0564022b66edadd1554d9f36e4917d6`, originada da [Pull Request #35](https://github.com/JhonnyBCastro/document-editor/pull/35)).
