@@ -76,6 +76,7 @@ export function createDocumentPresentation(host: HTMLElement, options?: Document
 
     let activeDisposers: Disposer[] = [];
     let isDisposing = false;
+    let renderEpoch = 0;
 
     const disposeAll = () => {
         if (isDisposing) return;
@@ -107,13 +108,26 @@ export function createDocumentPresentation(host: HTMLElement, options?: Document
             if (!container || isDisposing) {
                 throw new Error("Cannot render: presentation is currently disposing resources.");
             }
-            
+
+            const epoch = ++renderEpoch;
             disposeAll();
+            if (destroyed || epoch !== renderEpoch || !container) {
+                return;
+            }
             container.innerHTML = '';
 
             const totalPages = snapshot.pages.length;
+            const renderHeader = options?.renderHeader;
+            const renderFooter = options?.renderFooter;
+            const fragment = document.createDocumentFragment();
+            const pendingCallbacks: Array<{
+                region: 'header' | 'footer';
+                context: RunningContentContext;
+                mount: HTMLElement;
+            }> = [];
 
-            snapshot.pages.forEach((page, index) => {
+            for (let index = 0; index < totalPages; index++) {
+                const page = snapshot.pages[index];
                 const sheet = document.createElement('div');
                 sheet.className = 'document-presentation-sheet';
                 sheet.setAttribute('data-page-surface', '');
@@ -122,9 +136,9 @@ export function createDocumentPresentation(host: HTMLElement, options?: Document
                 sheet.style.left = `${page.sheetRect.left}px`;
                 sheet.style.width = `${page.sheetRect.width}px`;
                 sheet.style.height = `${page.sheetRect.height}px`;
-                container!.appendChild(sheet);
+                fragment.appendChild(sheet);
 
-                if (options?.renderHeader) {
+                if (renderHeader) {
                     const header = document.createElement('div');
                     header.className = 'document-presentation-header';
                     header.setAttribute('data-region', 'header');
@@ -133,20 +147,21 @@ export function createDocumentPresentation(host: HTMLElement, options?: Document
                     header.style.left = `${page.headerRect.left}px`;
                     header.style.width = `${page.headerRect.width}px`;
                     header.style.height = `${page.headerRect.height}px`;
-                    container!.appendChild(header);
-
-                    const context: RunningContentContext = {
-                        pageIndex: index,
-                        totalPages,
+                    fragment.appendChild(header);
+                    pendingCallbacks.push({
                         region: 'header',
-                        rect: { ...page.headerRect },
-                        pageProjection: clonePageProjection(page)
-                    };
-                    const disposer = options.renderHeader(context, header);
-                    if (typeof disposer === 'function') activeDisposers.push(disposer);
+                        mount: header,
+                        context: {
+                            pageIndex: index,
+                            totalPages,
+                            region: 'header',
+                            rect: { ...page.headerRect },
+                            pageProjection: clonePageProjection(page)
+                        }
+                    });
                 }
 
-                if (options?.renderFooter) {
+                if (renderFooter) {
                     const footer = document.createElement('div');
                     footer.className = 'document-presentation-footer';
                     footer.setAttribute('data-region', 'footer');
@@ -155,28 +170,53 @@ export function createDocumentPresentation(host: HTMLElement, options?: Document
                     footer.style.left = `${page.footerRect.left}px`;
                     footer.style.width = `${page.footerRect.width}px`;
                     footer.style.height = `${page.footerRect.height}px`;
-                    container!.appendChild(footer);
-
-                    const context: RunningContentContext = {
-                        pageIndex: index,
-                        totalPages,
+                    fragment.appendChild(footer);
+                    pendingCallbacks.push({
                         region: 'footer',
-                        rect: { ...page.footerRect },
-                        pageProjection: clonePageProjection(page)
-                    };
-                    const disposer = options.renderFooter(context, footer);
-                    if (typeof disposer === 'function') activeDisposers.push(disposer);
+                        mount: footer,
+                        context: {
+                            pageIndex: index,
+                            totalPages,
+                            region: 'footer',
+                            rect: { ...page.footerRect },
+                            pageProjection: clonePageProjection(page)
+                        }
+                    });
                 }
-            });
+            }
+
+            // Insere todas as superfícies em uma única mutação DOM antes dos callbacks
+            container.appendChild(fragment);
+
+            for (let i = 0; i < pendingCallbacks.length; i++) {
+                if (destroyed || epoch !== renderEpoch) break;
+                const item = pendingCallbacks[i];
+                const disposer = item.region === 'header'
+                    ? renderHeader!(item.context, item.mount)
+                    : renderFooter!(item.context, item.mount);
+                if (typeof disposer === 'function') {
+                    if (destroyed || epoch !== renderEpoch) {
+                        try {
+                            disposer();
+                        } catch (e) {
+                            console.error("DocumentPresentation: error executing disposer", e);
+                        }
+                        break;
+                    }
+                    activeDisposers.push(disposer);
+                }
+            }
         },
         clear() {
             if (destroyed || isDisposing) return;
+            renderEpoch++;
             disposeAll();
             container!.innerHTML = '';
         },
         destroy() {
             if (destroyed || isDisposing) return;
             destroyed = true;
+            renderEpoch++;
             try {
                 disposeAll();
             } finally {
