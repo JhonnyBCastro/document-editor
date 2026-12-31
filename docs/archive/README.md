@@ -43,11 +43,6 @@ Não foram importados os logs/capturas externos. Caminhos absolutos de máquina,
 - [REOPEN-002-F2.md](releases/REOPEN-002-F2.md)
 - [REOPEN-002-F3.md](releases/REOPEN-002-F3.md)
 
-## Governança histórica
-
-- [CONTRATO-CONSTRUTORES.md](governance/CONTRATO-CONSTRUTORES.md)
-- [COMPLEMENTO-HANDOFF-DIRETRIZES-CONSTRUTOR.md](governance/COMPLEMENTO-HANDOFF-DIRETRIZES-CONSTRUTOR.md)
-
 Os contratos de construtores registram o modo de trabalho daquele período; não impõem ao consumidor público etapas institucionais ou uma autorização permanente. O guia atual é [desenvolvimento](../development.md).
 
 ## Diário da Live Demo
