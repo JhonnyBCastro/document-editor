@@ -1,6 +1,6 @@
 # Desenvolvimento
 
-Trabalhe a partir da branch canônica `main` (referenciada em `26/11/2026` pela base canônica homologada `7d6c06fe7c67fbfa89015fc6b4d029509a897be3`, tree `110e09c1ffb69a008ed57737007c05d5609e414d`, após a incorporação da linha `feature/compose-next` via Pull Request #3, a iniciativa F3 via Pull Request #16, a manutenção pós-F3 via Pull Requests #21, #19 e #22 sobre o marco funcional `977f106c2fcf46771f46ae3a40813ddbc24f1297`, a consolidação documental via Pull Request #23, `AUTO-CSS-C01 V1` via Pull Request #24, `Debug Overlay V1` via Pull Request #25 e `R2-MANUAL-FIX` / `ED-TABLE-BOUNDARY-INV-001` via Pull Request #26). Os comandos abaixo são instruções operacionais para desenvolvimento, testes e verificação da biblioteca.
+Parta de `main` para desenvolver a biblioteca. O [marco funcional e os registros datados](provenance.md#marco-funcional-desta-documentação) identificam as verificações já realizadas. Esta página concentra ambiente, comandos e manutenção do repositório.
 
 Para testar consumo de pacote, use o [Quick Start](quick-start.md), em pasta separada. As instruções abaixo sobre build/testes da biblioteca são outro fluxo; não importar `src/` para contornar problemas do pacote.
 
@@ -56,7 +56,7 @@ npm run test:table:fragmentation
 npm run test:e2e
 ```
 
-> **Nota sobre `tsc --noEmit`:** permanece preservado sem alteração incidental o diagnóstico histórico `TS2454` relativo a `publicationResult` em `src/controller.ts`. O identificador nominal `0.1.0-rc.4` em `package.json` não representa release ou publicação npm.
+> **Verificação de tipos.** `test:types:public` confere o consumo das entradas públicas. `tsc --noEmit` tem alcance distinto. Os registros datados abaixo atribuem `TS2454` aos cortes em que foi observado. A versão do manifesto identifica o pacote local.
 
 Execute somente com as dependências locais previamente disponíveis e identificadas. Se algum executável estiver ausente, interrompa e registre a preparação necessária; estes comandos não instruem instalação, atualização ou uso de `npx`/`npm exec` com download implícito. O caminho local `node_modules/typescript/bin/tsc` e seu arquivo de entrada `lib/tsc.js` foram conferidos por leitura nesta preparação documental, sem executar o compilador; sua disponibilidade não é presumida em outras máquinas.
 
