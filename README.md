@@ -62,7 +62,9 @@ A factory instala a própria extensão de paginação. Use `instance.editor` par
 - **Conteúdo.** Fragmentação depende de schema e elegibilidade. Imagens, NodeViews e blocos indivisíveis não têm fragmentação geral.
 - **Estabilidade e impressão.** A biblioteca pode emitir uma disposição parcial ou manter uma espera pendente nos caminhos documentados. Consulte os diagnósticos antes de decidir usar o resultado, sobretudo para impressão integral.
 
-Veja as [limitações](docs/limitations.md), a [API](docs/api.md), a [arquitetura](docs/architecture.md), a [Live Demo](examples/live-demo/NOTES.md) e a [proveniência](docs/provenance.md). Para trabalhar na própria biblioteca, consulte [Desenvolvimento](docs/development.md).
+Use a [Live Demo](examples/live-demo/NOTES.md) para experimentar a edição paginada com seus próprios documentos JSON, editar tabelas e inspecionar a disposição com o Debug Overlay. A Demo é executada a partir do checkout local.
+
+Veja as [limitações](docs/limitations.md), a [API](docs/api.md), a [arquitetura](docs/architecture.md) e a [proveniência](docs/provenance.md). Para trabalhar na própria biblioteca, consulte [Desenvolvimento](docs/development.md).
 
 ## Licença
 
