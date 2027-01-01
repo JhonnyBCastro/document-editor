@@ -68,7 +68,7 @@ As configurações de build geram bundles e declarações via plugin DTS. Isso n
 
 ## Live Demo e checker
 
-As [instruções atuais da Demo](../examples/live-demo/NOTES.md) cobrem servidor, URL, cenários e dependências de browser. A Demo usa as entradas públicas do pacote, por autorreferência aos artefatos locais de `dist/`, sem alias para `src/`. Oferece montagem coordenada e manual; não equivale a uma instalação independente. A verificação focal da manutenção de 29/10/2026 está identificada nas notas da Demo, separada dos resultados históricos abaixo. Os processos escrevem caches e usam perfil temporário de navegador; a sessão visual é uma verificação distinta do checker headless.
+As [instruções da Demo](../examples/live-demo/NOTES.md) cobrem a instalação pelos lockfiles, o build da biblioteca deste checkout, o servidor local e a geração da demonstração estática. A aplicação consome as entradas públicas de `dist/` por um vínculo local com o pacote da raiz. Oferece montagem coordenada e manual. A Demo serve à exploração das capacidades da biblioteca. A validação de instalação em consumidor independente segue o [Quick Start](quick-start.md). A verificação da Demo linear de 29/10/2026 permanece no [registro histórico](../examples/live-demo/NOTES.md#registro-histórico-da-demo-linear).
 
 Não confundir `freshLayoutRound` com `idempotent`. Os resultados negativos e violações devem ser lidos mesmo quando o checker termina com código zero. Veja [limitações](limitations.md).
 

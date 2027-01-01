@@ -1,90 +1,100 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="pt-BR">
-
 <head>
-  <meta charset="UTF-8" />
-  <link rel="icon" href="data:," />
-  <title>Live Demo — Core e Presentation</title>
-  <style>
-    body {
-      margin: 0;
-      background: #e5e5e5;
-      font-family: sans-serif;
-    }
-
-    #bar {
-      position: sticky;
-      top: 0;
-      z-index: 10;
-      background: #222;
-      color: #fff;
-      padding: 6px 12px;
-      font-size: 13px;
-    }
-
-    #stage {
-      position: relative;
-      width: var(--page-width, 816px);
-      margin: 20px auto;
-    }
-
-    #presentation-host {
-      position: absolute;
-      top: 0;
-      left: 0;
-      width: var(--page-width, 816px);
-      pointer-events: none;
-      z-index: 0;
-    }
-
-    #editor {
-      position: relative;
-      z-index: 1;
-    }
-
-    .manual .ProseMirror {
-      width: var(--page-width, 816px);
-      box-sizing: border-box;
-      padding: var(--page-top, 96px) var(--page-right, 96px) var(--page-bottom, 96px) var(--page-left, 96px);
-      outline: none;
-      background: transparent;
-    }
-
-    /* A aplicação mantém o texto editável acima das folhas decorativas. */
-    .coordinated .ProseMirror {
-      position: relative;
-      z-index: 2;
-    }
-
-    .page-break {
-      border-top: 1px dashed #c00;
-      height: 0;
-    }
-
-    .badge-warn {
-      margin-left: 10px;
-      background: #b45309;
-      color: #fff;
-      padding: 2px 6px;
-      border-radius: 3px;
-      font-size: 11px;
-    }
-  </style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>Live Demo — Document Editor Library</title>
 </head>
-
 <body>
-  <div id="bar">
-    conteúdo: <select id="fx"><option value="mini">mini (linear)</option>
-      <option disabled>PE-S / PE-M / PE-L: tabelas fora deste schema</option></select>
-    fluxo: <select id="flow"><option value="coordinated">Coordenado V1</option><option value="manual">Manual: Core + Presentation</option></select>
-    modo visual: <strong>composed</strong>
-    <button id="go">Recriar editor</button> <span id="diag"></span>
-    <span class="badge-warn">Tabelas indisponíveis neste schema; texto, títulos e edição disponíveis</span>
-  </div>
-  <div id="stage">
+  <div id="app" class="app-shell">
+    <header class="app-header">
+      <h1>Live Demo — Document Editor Library</h1>
+      <div class="header-options">
+        <label>Montagem
+          <select id="flow">
+            <option value="coordinated">Coordenada</option>
+            <option value="manual">Manual</option>
+          </select>
+        </label>
+        <details class="provenance">
+          <summary>Procedência</summary>
+          <p id="provenance"></p>
+        </details>
+      </div>
+    </header>
 
+    <div class="toolbar" role="group" aria-label="Ferramentas de edição">
+      <div class="toolbar-group" role="group" aria-label="Formatação">
+        <button type="button" data-command="bold" aria-label="Negrito" title="Negrito"><strong>B</strong></button>
+        <button type="button" data-command="italic" aria-label="Itálico" title="Itálico"><em>I</em></button>
+        <button type="button" data-command="heading1" aria-label="Título 1" title="Título 1">H1</button>
+        <button type="button" data-command="heading2" aria-label="Título 2" title="Título 2">H2</button>
+        <button type="button" data-command="bulletList" aria-label="Lista com marcadores">• Lista</button>
+        <button type="button" data-command="orderedList" aria-label="Lista numerada">1. Lista</button>
+        <button type="button" data-command="codeBlock" aria-label="Bloco de código" title="Bloco de código">&lt;/&gt;</button>
+      </div>
+      <div class="toolbar-group" role="group" aria-label="Histórico">
+        <button type="button" data-command="undo" aria-label="Desfazer" title="Desfazer">↶</button>
+        <button type="button" data-command="redo" aria-label="Refazer" title="Refazer">↷</button>
+      </div>
+      <div class="toolbar-group" role="group" aria-label="Tabela">
+        <button type="button" data-command="insertTable" aria-label="Inserir tabela plana">Tabela</button>
+        <button type="button" data-command="addRowAfter" data-table aria-label="Adicionar linha" title="Adicionar linha">+Linha</button>
+        <button type="button" data-command="deleteRow" data-table aria-label="Remover linha" title="Remover linha">−Linha</button>
+        <button type="button" data-command="addColumnAfter" data-table aria-label="Adicionar coluna" title="Adicionar coluna">+Col</button>
+        <button type="button" data-command="deleteColumn" data-table aria-label="Remover coluna" title="Remover coluna">−Col</button>
+        <button type="button" data-command="deleteTable" data-table aria-label="Remover tabela" title="Remover tabela">×Tab</button>
+      </div>
+      <div class="toolbar-group" role="group" aria-label="Paginação">
+        <button type="button" data-command="pageBreak" aria-label="Inserir quebra de página">Quebra</button>
+        <button type="button" id="overlay" aria-label="Debug Overlay" aria-pressed="false">Overlay OFF</button>
+      </div>
+    </div>
+
+    <div class="workspace">
+      <aside class="sidebar" aria-labelledby="documents-heading">
+        <div>
+          <h2 id="documents-heading">Documentos</h2>
+          <div class="sample-list">
+            <button type="button" data-sample="empty" data-document-action>Em branco</button>
+            <button type="button" data-sample="mini" data-document-action>Texto longo</button>
+            <button type="button" data-sample="code" data-document-action>Código e espaços</button>
+            <button type="button" data-sample="table" data-document-action>Tabelas</button>
+          </div>
+        </div>
+        <div class="sidebar-actions">
+          <button id="import" type="button" data-document-action>Importar JSON</button>
+          <input id="file" type="file" accept=".json,application/json" hidden>
+          <button id="export" type="button" data-document-action>Exportar JSON</button>
+          <button id="print" type="button" data-document-action>Imprimir</button>
+        </div>
+      </aside>
+      <main id="viewport" aria-label="Editor paginado"><div id="stage"></div></main>
+    </div>
+
+    <footer class="status-bar">
+      <span id="message" role="status">Editor pronto</span>
+      <span id="diag" aria-label="Última disposição publicada">Aguardando disposição</span>
+      <span id="diagnostic-codes" hidden></span>
+    </footer>
   </div>
+
+  <dialog id="import-dialog" aria-labelledby="import-title">
+    <h2 id="import-title">Importar JSON</h2>
+    <p>Escolha um arquivo ou cole o JSON. Aplicar substitui o documento aberto.</p>
+    <div class="controls">
+      <button id="choose-file" type="button">Escolher arquivo…</button>
+      <span id="file-name"></span>
+    </div>
+    <label for="json">Conteúdo do documento</label>
+    <textarea id="json" spellcheck="false"></textarea>
+    <p id="json-error" role="alert" hidden></p>
+    <div class="controls">
+      <button id="cancel-import" type="button">Cancelar</button>
+      <button id="apply-import" type="button">Aplicar JSON</button>
+    </div>
+  </dialog>
   <script type="module" src="./main.ts"></script>
 </body>
-
 </html>

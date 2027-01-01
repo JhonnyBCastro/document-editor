@@ -8,7 +8,7 @@ Base canônica documental adotada em `26/11/2026` (branch `main`): `7d6c06fe7c67
 - Ownership transacional de decorações no plugin, bridge interna e remapeamento.
 - Recorrência de capacidade e validação de carriers/decisões estruturais.
 - Reatividade por identidade, tamanho e igualdade documental (`Node.eq`), incluindo diferenças de texto, marcas e atributos com tamanho/estrutura preservados; mantido o sinal interno de configuração, com os limites descritos na [API](api.md).
-- Live Demo independente dos consumidores removidos, com texto linear, títulos e edição; cenários tabulares explicitamente indisponíveis. Na manutenção de 29/10/2026, imports públicos por `dist/` local e fluxos coordenado/manual foram conferidos no recorte descrito nas [notas da Demo](../examples/live-demo/NOTES.md), sem validar literalmente os exemplos completos com StarterKit.
+- No marco histórico deste backlog, a Live Demo era independente dos consumidores removidos e oferecia texto linear, títulos e edição. Os cenários tabulares ainda estavam indisponíveis naquele corte. Na manutenção de 29/10/2026, imports públicos por `dist/` local e fluxos coordenado/manual foram conferidos no recorte descrito nas [notas da Demo](../examples/live-demo/NOTES.md), sem validar literalmente os exemplos completos com StarterKit.
 - Linha de desenvolvimento consolidada localmente e enviada ao remoto, preservando a proveniência canônica e experimental.
 
 - Quick Start primário com Composição Coordenada V1 (`createDocumentEditor`), validado literalmente em consumidor independente limpo com TypeScript, build Vite e execução em navegador; receita de montagem manual avançada preservada.
@@ -38,6 +38,8 @@ Base canônica documental adotada em `26/11/2026` (branch `main`): `7d6c06fe7c67
 - Validação prática (`VP-01`–`VP-03`) e promoção/integração de `R2-MANUAL-FIX` (`PR #26`, `7d6c06fe`): aceite favorável do Autor no alcance exercitado (incluindo quebras manuais e edição em `VP-03`, sem reprodução do congelamento nos cenários relatados), preservando expressamente `D-CV-28` (`TB-C02`, `TB-ACC-07` e `P-03` parciais no cenário multipágina `blockedMultiPage`, sem constituir aceite genérico de overflow), `MF-P03`/`MF-ACC-03`/`04` restritos aos recortes demonstrados, geometria simulada/Compose (`53/53` e `38/38` dentro de `1 CSS px` com HTTP `404` não determinado), `TS2454` preexistente (`src/controller.ts:1736`) e indisponibilidade histórica do `test:e2e`.
 
 ## Planejado ou pendente
+
+Os itens 3 e 4 registram a situação histórica da Demo. Para o percurso a partir do checkout, a edição tabular e o alcance da aplicação demonstrativa, consulte as [instruções da Demo](../examples/live-demo/NOTES.md). Eventuais matrizes adicionais de consumo independente têm escopo próprio.
 
 1. Investigar idempotência negativa, violações geométricas e HTTP 404 com hipótese e escopo próprios; sem atribuição causal antecipada.
 2. Ampliar evidências de reatividade somente com hipótese e escopo próprios: a correção documental está implementada e o ensaio real cobriu duas edições textuais de mesmo tamanho, não uma matriz visual geral de marcas/atributos ou desempenho. Mudanças externas de geometria e a tarefa focal C-05 permanecem independentes.

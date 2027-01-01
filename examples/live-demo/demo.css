@@ -1,0 +1,197 @@
+/* Organização da aplicação inspirada no Consumer Lab.
+   A tipografia e a geometria das folhas permanecem nas regras do editor. */
+:root {
+  --surface: #fff;
+  --muted-surface: #f8fafc;
+  --line: #e2e8f0;
+  --ink: #0f172a;
+  --muted-ink: #475569;
+}
+
+body {
+  margin: 0;
+  background: #e9eef5;
+  color: var(--ink);
+  font-family: system-ui, sans-serif;
+}
+
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.app-header, .header-options, .toolbar, .toolbar-group, .status-bar, .controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.app-header, .toolbar, .status-bar {
+  background: var(--surface);
+  padding: 6px 16px;
+}
+
+.app-header {
+  justify-content: space-between;
+  gap: 6px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.app-header h1 { margin: 0; font-size: 1rem; }
+.header-options { gap: 8px 12px; font-size: .8rem; }
+.header-options label { display: flex; align-items: center; gap: 5px; }
+.provenance { position: relative; z-index: 20; }
+.provenance summary { cursor: pointer; color: var(--muted-ink); }
+.provenance p {
+  position: absolute;
+  inset: 100% 0 auto auto;
+  width: max-content;
+  max-width: min(22rem, 80vw);
+  margin: 6px 0 0;
+  padding: 8px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 4px 14px #0f172a1a;
+}
+
+.toolbar { gap: 6px 10px; border-bottom: 1px solid var(--line); }
+.toolbar-group { gap: 4px; }
+.toolbar-group + .toolbar-group { padding-inline-start: 9px; border-inline-start: 1px solid var(--line); }
+
+button, select {
+  min-height: 29px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: .8rem;
+}
+button { cursor: pointer; }
+button:hover:not(:disabled) { background: #edf2f7; }
+button:disabled { opacity: .45; cursor: default; }
+:where(button, select, summary):focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+#overlay[aria-pressed="true"] { background: #fef3c7; border-color: #f59e0b; color: #92400e; }
+
+.workspace { display: flex; flex: 1; min-height: 0; }
+.sidebar {
+  box-sizing: border-box;
+  width: clamp(10rem, 14vw, 13.75rem);
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 12px;
+  overflow: auto;
+  background: var(--surface);
+  border-inline-end: 1px solid var(--line);
+}
+
+.sidebar h2 {
+  margin: 0 0 8px;
+  color: var(--muted-ink);
+  font-size: .7rem;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+
+.sample-list, .sidebar-actions { display: flex; flex-direction: column; gap: 5px; }
+.sample-list button { border-color: transparent; background: var(--muted-surface); text-align: start; }
+
+#viewport {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 20px 16px 32px;
+}
+
+.status-bar {
+  gap: 4px 12px;
+  max-height: 5rem;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  color: var(--muted-ink);
+  font-size: .75rem;
+}
+
+#diagnostic-codes {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #fef3c7;
+  color: #92400e;
+  font-family: ui-monospace, monospace;
+  overflow-wrap: anywhere;
+}
+
+.controls { gap: 6px; margin: 8px 0; }
+
+@media screen and (max-width: 620px) {
+  .app-header, .toolbar, .status-bar { padding-inline: 8px; }
+  .workspace { flex-direction: column; }
+  .sidebar {
+    width: auto;
+    gap: 6px;
+    padding: 6px 8px;
+    border-inline-end: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .sample-list, .sidebar-actions { flex-direction: row; flex-wrap: wrap; }
+}
+
+#stage {
+  position: relative;
+  width: var(--page-width);
+  margin-inline: auto;
+}
+
+#presentation-host {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+#editor, .coordinated .document-editor-core-mount {
+  position: relative;
+  z-index: 2;
+}
+
+.manual .ProseMirror {
+  width: var(--page-width);
+  box-sizing: border-box;
+  padding: var(--page-margin);
+  background: transparent;
+}
+
+#stage .ProseMirror {
+  font: 15px/1.55 Georgia, 'Times New Roman', serif;
+  outline: none;
+}
+
+#stage .ProseMirror p { margin: 0 0 .85em; }
+#stage .ProseMirror h1, #stage .ProseMirror h2 { font-family: system-ui, sans-serif; margin: 0 0 .55em; }
+#stage .ProseMirror ul, #stage .ProseMirror ol { margin: 0 0 .85em; padding-left: 1.5em; }
+#stage .ProseMirror table { border-collapse: collapse; table-layout: fixed; width: 100%; margin: 0 0 1em; }
+#stage .ProseMirror :is(td, th) { border: 1px solid #94a3b8; padding: 6px 8px; vertical-align: top; font-size: 13.5px; }
+#stage .ProseMirror th { background: #f1f5f9; }
+#stage .ProseMirror :is(td, th) p { margin: 0; }
+#stage .ProseMirror .page-break { border-top: 1px dashed #64748b; }
+
+#import-dialog { width: min(40rem, calc(100vw - 4rem)); border: 1px solid #94a3b8; }
+#import-dialog::backdrop { background: #0f172a66; }
+#json { box-sizing: border-box; width: 100%; min-height: 12rem; font: .85rem monospace; }
+#json-error { color: #991b1b; }
+
+@media print {
+  .app-shell { display: block; height: auto; overflow: visible; }
+  .app-header, .toolbar, .sidebar, .status-bar, #import-dialog { display: none !important; }
+  .workspace { display: block; }
+  #viewport { padding: 0; overflow: visible; background: white; }
+  #stage { margin: 0; }
+  #stage .ProseMirror .page-break { border-color: transparent; }
+}

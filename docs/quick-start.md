@@ -187,7 +187,7 @@ Para usar esse exemplo de personalização, crie `src/style.css` e importe `./st
 
 Na pasta consumidora, execute `npm run dev` e abra a URL que o Vite indicar. O editor deve mostrar o texto distribuído em mais de uma folha. Edite um parágrafo, acompanhe a próxima disposição no indicador e inspecione a lista de diagnósticos no console quando houver ocorrências. Use **Encerrar editor** para observar o descarte e encerre o servidor com `Ctrl+C`.
 
-`npm run check` é a conferência de tipos da aplicação. `npm run build` encadeia essa conferência e o build do consumidor. A [Live Demo](../examples/live-demo/NOTES.md) é outro percurso, voltado a explorar a biblioteca dentro do repositório.
+`npm run check` é a conferência de tipos da aplicação. `npm run build` encadeia essa conferência e o build do consumidor. A [Live Demo](../examples/live-demo/NOTES.md) é outro percurso, voltado a explorar a biblioteca compilada a partir do próprio repositório. A interface oferece edição tabular, importação e exportação de JSON, diagnósticos, Debug Overlay e impressão.
 
 ## Presets e configurações cotidianas
 

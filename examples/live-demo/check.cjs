@@ -6,9 +6,9 @@
 //  C) no de paginas == quebras + 1 e diagnostics reportados
 const puppeteer = require('puppeteer-core');
 
-// Cenarios suportados nesta versao delimitada: 'mini' e sinteticos 'p:N' (cenarios tabulares PE-* estao indisponiveis sem @tiptap/extension-table)
+// Cenarios suportados nesta versao delimitada: 'mini' e sinteticos 'p:N' (checagem linear; os exemplares tabulares podem ser importados pela interface)
 const SCENARIOS = (process.env.SCENARIOS || 'mini,p:370,p:600').split(',').map(x => x === 'long' ? 'p:600' : x);
-const BASE = process.env.BASE || 'http://localhost:8544/';
+const BASE = process.env.BASE || 'http://127.0.0.1:8544/';
 const SYN = sc => (sc.startsWith('p:') ? +sc.slice(2) : 0);
 
 (async () => {
@@ -19,10 +19,8 @@ const SYN = sc => (sc.startsWith('p:') ? +sc.slice(2) : 0);
   page.on('console', m => { if (m.type() === 'error') console.log('CONSOLE.ERROR', m.text()); });
   for (const sc of SCENARIOS) {
     await page.goto(BASE, { waitUntil: 'load' });
-    const modeSelect = await page.$('#mode');
-    if (modeSelect) await page.select('#mode', process.env.MODE || 'composed');
-    if (!SYN(sc)) await page.select('#fx', sc);
-    await page.click('#go');
+    await page.select('#flow', process.env.MODE || 'coordinated');
+    if (!SYN(sc)) await page.click(`[data-sample=${JSON.stringify(sc)}]`);
     await page.waitForFunction(() => window.__snap, { timeout: 15000 });
     if (SYN(sc)) {
       await page.evaluate((N) => {
