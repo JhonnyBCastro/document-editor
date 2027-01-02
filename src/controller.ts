@@ -2850,18 +2850,40 @@ export class PaginationController {
             blockedRegions: [...ctx.blockedRegions],
         };
 
+        const fragmentedCellPositions = new Set<number>();
+
         const { decorations: cellVisualDecos, signature: cellFrameSignature } =
             ctx.intraparTableBreakMeta.size > 0
-                ? this.buildFragmentedCellDecorations(ctx.intraparTableBreakMeta, totalGapSize, usableHeight, getCumulativeDisplacement)
+                ? this.buildFragmentedCellDecorations(
+                      ctx.intraparTableBreakMeta,
+                      totalGapSize,
+                      usableHeight,
+                      getCumulativeDisplacement,
+                      fragmentedCellPositions
+                  )
                 : { decorations: [] as Decoration[], signature: '' };
 
         const { decorations: rowVisualDecos, signature: rowFrameSignature } =
             ctx.intrarowTableMeta.size > 0
-                ? this.buildCoordinatedIntrarowDecorations(ctx.intrarowTableMeta, totalGapSize, usableHeight, getCumulativeDisplacement)
+                ? this.buildCoordinatedIntrarowDecorations(
+                      ctx.intrarowTableMeta,
+                      totalGapSize,
+                      usableHeight,
+                      getCumulativeDisplacement,
+                      fragmentedCellPositions
+                  )
                 : { decorations: [] as Decoration[], signature: '' };
 
-        const combinedFrameSignature = (cellFrameSignature || rowFrameSignature)
-            ? `${cellFrameSignature}||${rowFrameSignature}`
+        const hasTransportedRowBreak = breaks.some(
+            b => b.renderer === 'table-row-spacer' && Number.isFinite(b.effectiveDisplacement) && b.effectiveDisplacement > 0
+        );
+        const { decorations: transportedRowVisualDecos, signature: transportedRowFrameSignature } =
+            hasTransportedRowBreak
+                ? this.buildTransportedRowVisualDecorations(breaks, fragmentedCellPositions)
+                : { decorations: [] as Decoration[], signature: '' };
+
+        const combinedFrameSignature = (cellFrameSignature || rowFrameSignature || transportedRowFrameSignature)
+            ? `${cellFrameSignature}||${rowFrameSignature}||${transportedRowFrameSignature}`
             : '';
         const hadPrevFragmentedSignature = this.prevFragmentedCellSignature !== '';
         if (combinedFrameSignature !== this.prevFragmentedCellSignature) {
@@ -2914,6 +2936,7 @@ export class PaginationController {
                 layoutSignature === this.lastPublishedLayoutSignature &&
                 cellVisualDecos.length === 0 &&
                 rowVisualDecos.length === 0 &&
+                transportedRowVisualDecos.length === 0 &&
                 !hadPrevFragmentedSignature &&
                 combinedFrameSignature === '';
 
@@ -3012,6 +3035,7 @@ export class PaginationController {
                     ...breaks.flatMap(b => createDecorationFromDecision(b, this.layout, totalGapSize, this.view.state.doc, this.visualMode)),
                     ...cellVisualDecos,
                     ...rowVisualDecos,
+                    ...transportedRowVisualDecos,
                 ];
                 newSet = DecorationSet.create(this.view.state.doc, decos);
             }
@@ -3655,7 +3679,8 @@ export class PaginationController {
             const ch = cellDom.children[i] as HTMLElement;
             if (
                 ch.classList.contains('page-break-widget') ||
-                ch.classList.contains('document-cell-fragment-overlay')
+                ch.classList.contains('document-cell-fragment-overlay') ||
+                ch.classList.contains('document-transported-row-overlay')
             ) {
                 continue;
             }
@@ -4627,17 +4652,11 @@ export class PaginationController {
         return { status: 'none' };
     }
 
-    private buildSingleCellFragmentOverlay(
-        cellPos: number,
-        cellNode: any,
-        totalGapSize: number,
-        priorDispBeforeCell: number,
-        boundaryYs: ReadonlyArray<{ bottomY: number; nextTopY: number }>
-    ): { decorations: Decoration[]; signature: string } | null {
-        if (boundaryYs.length === 0) return null;
-        const cellDom = this.view.nodeDOM(cellPos) as HTMLElement | null;
-        if (!cellDom) return null;
-
+    private resolveCachedCellBorder(cellDom: HTMLElement): {
+        cached: CachedCellBorder;
+        visibleEdges: Array<{ w: number; s: string; c: string }>;
+        isTransparentColor: (c: string | null | undefined) => boolean;
+    } | null {
         const cs = window.getComputedStyle(cellDom);
         const topWidth = parseFloat(cs.borderTopWidth) || 0;
         const rightWidth = parseFloat(cs.borderRightWidth) || 0;
@@ -4652,14 +4671,16 @@ export class PaginationController {
             !c || c === 'transparent' || c === 'rgba(0, 0, 0, 0)';
 
         const prevCached = this.cellOriginalBorderCache.get(cellDom);
-        const isCurrentlyFragmented = cellDom.classList.contains('document-fragmented-cell');
+        const isCurrentlyDecorated =
+            cellDom.classList.contains('document-fragmented-cell') ||
+            cellDom.classList.contains('document-transported-row-cell');
         const computedColorsVisible =
             !isTransparentColor(cs.borderTopColor) ||
             !isTransparentColor(cs.borderRightColor) ||
             !isTransparentColor(cs.borderBottomColor) ||
             !isTransparentColor(cs.borderLeftColor);
 
-        const cached: CachedCellBorder = (!prevCached || !isCurrentlyFragmented || computedColorsVisible)
+        const cached: CachedCellBorder = (!prevCached || !isCurrentlyDecorated || computedColorsVisible)
             ? {
                 topWidth,
                 rightWidth,
@@ -4692,11 +4713,120 @@ export class PaginationController {
             { w: cached.rightWidth, s: cached.rightStyle, c: cached.rightColor },
             { w: cached.bottomWidth, s: cached.bottomStyle, c: cached.bottomColor },
             { w: cached.leftWidth, s: cached.leftStyle, c: cached.leftColor },
-        ].filter(e => e.w > 0 && e.s !== 'none' && !isTransparentColor(e.c));
+        ].filter(e => e.w > 0 && e.s !== 'none' && e.s !== 'hidden' && !isTransparentColor(e.c));
 
         if (visibleEdges.length === 0) {
             return null;
         }
+        return { cached, visibleEdges, isTransparentColor };
+    }
+
+    private buildTransportedRowVisualDecorations(
+        breaks: BreakDecision[],
+        excludedCellPositions: Set<number>
+    ): { decorations: Decoration[]; signature: string } {
+        const decorations: Decoration[] = [];
+        const sigParts: string[] = [];
+        if (typeof document === 'undefined' || typeof window === 'undefined') {
+            return { decorations, signature: '' };
+        }
+        const doc = this.view.state.doc;
+
+        for (let bi = 0; bi < breaks.length; bi++) {
+            const br = breaks[bi];
+            if (br.renderer !== 'table-row-spacer') continue;
+            if (!Number.isFinite(br.effectiveDisplacement) || br.effectiveDisplacement <= 0) continue;
+
+            const trNode = doc.nodeAt(br.pos);
+            if (!trNode || trNode.type.name !== 'tableRow') continue;
+
+            let cellPos = br.pos + 1;
+            const rowCellSigs: string[] = [];
+            for (let ci = 0; ci < trNode.childCount; ci++) {
+                const cellNode = trNode.child(ci);
+                const curCellPos = cellPos;
+                cellPos += cellNode.nodeSize;
+
+                if (cellNode.type.name !== 'tableCell' && cellNode.type.name !== 'tableHeader') {
+                    continue;
+                }
+                if (excludedCellPositions.has(curCellPos)) {
+                    continue;
+                }
+
+                const cellDom = this.view.nodeDOM(curCellPos) as HTMLElement | null;
+                if (!cellDom || cellDom.nodeType !== 1) continue;
+
+                const resolved = this.resolveCachedCellBorder(cellDom);
+                if (!resolved) continue;
+                const { cached } = resolved;
+
+                const nodeDeco = Decoration.node(
+                    curCellPos,
+                    curCellPos + cellNode.nodeSize,
+                    { class: 'document-transported-row-cell' },
+                    { structural: false }
+                );
+
+                const overlayRoot = document.createElement('div');
+                overlayRoot.className = 'document-transported-row-overlay';
+                overlayRoot.setAttribute('data-transported-row-gap', br.effectiveDisplacement.toFixed(2));
+                overlayRoot.style.position = 'absolute';
+                overlayRoot.style.top = '0';
+                overlayRoot.style.left = '0';
+                overlayRoot.style.width = '100%';
+                overlayRoot.style.height = '100%';
+                overlayRoot.style.pointerEvents = 'none';
+                overlayRoot.style.userSelect = 'none';
+
+                const frame = document.createElement('div');
+                frame.className = 'document-transported-row-frame';
+                frame.style.top = `${br.effectiveDisplacement - cached.topWidth}px`;
+                frame.style.bottom = `-${cached.bottomWidth}px`;
+                frame.style.left = `-${cached.leftWidth}px`;
+                frame.style.right = `-${cached.rightWidth}px`;
+                frame.style.borderTop = `${cached.topWidth}px ${cached.topStyle} ${cached.topColor}`;
+                frame.style.borderRight = `${cached.rightWidth}px ${cached.rightStyle} ${cached.rightColor}`;
+                frame.style.borderBottom = `${cached.bottomWidth}px ${cached.bottomStyle} ${cached.bottomColor}`;
+                frame.style.borderLeft = `${cached.leftWidth}px ${cached.leftStyle} ${cached.leftColor}`;
+                overlayRoot.appendChild(frame);
+
+                const overlayDeco = Decoration.widget(
+                    curCellPos + cellNode.nodeSize - 1,
+                    overlayRoot,
+                    { side: 1, ignoreSelection: true, structural: false } as any
+                );
+
+                decorations.push(nodeDeco, overlayDeco);
+                rowCellSigs.push(
+                    `${curCellPos}:g${br.effectiveDisplacement.toFixed(2)}:${cached.topWidth}:${cached.rightWidth}:${cached.bottomWidth}:${cached.leftWidth}:${cached.topStyle}:${cached.rightStyle}:${cached.bottomStyle}:${cached.leftStyle}:${cached.topColor}:${cached.rightColor}:${cached.bottomColor}:${cached.leftColor}`
+                );
+            }
+
+            if (rowCellSigs.length > 0) {
+                sigParts.push(`tr@${br.pos}[${rowCellSigs.join('|')}]`);
+            }
+        }
+
+        return { decorations, signature: sigParts.join(';') };
+    }
+
+    private buildSingleCellFragmentOverlay(
+        cellPos: number,
+        cellNode: any,
+        totalGapSize: number,
+        priorDispBeforeCell: number,
+        boundaryYs: ReadonlyArray<{ bottomY: number; nextTopY: number }>
+    ): { decorations: Decoration[]; signature: string } | null {
+        if (boundaryYs.length === 0) return null;
+        const cellDom = this.view.nodeDOM(cellPos) as HTMLElement | null;
+        if (!cellDom) return null;
+
+        const resolved = this.resolveCachedCellBorder(cellDom);
+        if (!resolved) {
+            return null;
+        }
+        const { cached, visibleEdges, isTransparentColor } = resolved;
         const fallbackSplitColor = visibleEdges[0].c;
         const splitBottomColor = !isTransparentColor(cached.bottomColor) ? cached.bottomColor : fallbackSplitColor;
         const splitTopColor = !isTransparentColor(cached.topColor) ? cached.topColor : fallbackSplitColor;
@@ -4804,7 +4934,8 @@ export class PaginationController {
         intraparTableBreakMeta: Map<number, { tableEnd: number; breaks: Array<{ pos: number; targetNeutralY: number; spaceLeft: number; disp: number }> }>,
         totalGapSize: number,
         usableHeight: number,
-        getCumulativeDisplacement: (atPos: number) => number
+        getCumulativeDisplacement: (atPos: number) => number,
+        decoratedCellPositions?: Set<number>
     ): { decorations: Decoration[]; signature: string } {
         const decorations: Decoration[] = [];
         const sigParts: string[] = [];
@@ -4832,6 +4963,7 @@ export class PaginationController {
             void usableHeight;
             const built = this.buildSingleCellFragmentOverlay(cellPos, cellNode, totalGapSize, priorDispBeforeCell, boundaryYs);
             if (built) {
+                decoratedCellPositions?.add(cellPos);
                 decorations.push(...built.decorations);
                 sigParts.push(built.signature);
             }
@@ -4850,7 +4982,8 @@ export class PaginationController {
         }>,
         totalGapSize: number,
         usableHeight: number,
-        getCumulativeDisplacement: (atPos: number) => number
+        getCumulativeDisplacement: (atPos: number) => number,
+        decoratedCellPositions?: Set<number>
     ): { decorations: Decoration[]; signature: string } {
         const decorations: Decoration[] = [];
         const sigParts: string[] = [];
@@ -4907,6 +5040,7 @@ export class PaginationController {
                     const cellNode = rowNode.child(c);
                     const built = this.buildSingleCellFragmentOverlay(cellPos, cellNode, totalGapSize, priorBeforeRow, boundaryYs);
                     if (built) {
+                        decoratedCellPositions?.add(cellPos);
                         decorations.push(...built.decorations);
                         cellFrameSigs.push(built.signature);
                     }

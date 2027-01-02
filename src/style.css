@@ -34,6 +34,22 @@
   padding: 0;
 }
 
+/* Acabamento visual delimitado para linhas inteiras transportadas entre folhas */
+.ProseMirror.document-editor-paginated .page-break-row > td.document-transported-row-cell,
+.ProseMirror.document-editor-paginated .page-break-row > th.document-transported-row-cell {
+  border-color: transparent !important;
+  position: relative;
+}
+
+.document-transported-row-frame {
+  position: absolute;
+  pointer-events: none;
+  user-select: none;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
 /* Impressão e PDF */
 @media print {
   @page { 
