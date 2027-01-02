@@ -3426,9 +3426,9 @@ export class PaginationController {
         const crossingTableExit = nextScanPos >= tableEnd;
         const crossingManualCeiling =
             nextManualPos !== Infinity && nextManualPos > tablePos && nextScanPos >= nextManualPos;
-        if (!crossingTableExit && !crossingManualCeiling) {
-            // Para M×N assimétrica, verificar saída iminente de uma linha intermediária cujo início/final curto
-            // ainda está abaixo de targetNeutralY enquanto outra célula da mesma linha já excedeu targetNeutralY.
+        if (!crossingManualCeiling) {
+            // Antes de verificar o fechamento da tabela, considerar o fundo da linha intermediária
+            // em que a sonda está, inclusive quando o passo cruza as duas fronteiras.
             let rPos = tablePos + 1;
             for (let r = 0; r < tableNode.childCount - 1; r++) {
                 const rNode = tableNode.child(r);
@@ -3486,8 +3486,8 @@ export class PaginationController {
                 }
                 rPos = rEnd;
             }
-            return null;
         }
+        if (!crossingTableExit && !crossingManualCeiling) return null;
 
         const candidate = this.resolveOverflowingTableClosingCandidate(
             ctx,

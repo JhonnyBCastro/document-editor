@@ -163,7 +163,7 @@ function makeTestCtx(docSize: number, targetNeutralY = 976) {
 }
 
 describe('Intermediate row anchor resolution in M×N flat textual tables', () => {
-    it('anchors intermediate-row collective overflow inside the last cell instead of returning rEnd - 1', () => {
+    it.each([false, true])('anchors intermediate-row collective overflow inside the last cell (step exits table: %s)', (crossesTableExit) => {
         const { editor, controller } = mountTestEditor(buildAsymmetric3x3Doc());
         const doc = editor.state.doc;
         const { tNode, rPos: r1Pos, rEnd: r1End, cells } = getRowOffsets(doc, 1);
@@ -197,7 +197,7 @@ describe('Intermediate row anchor resolution in M×N flat textual tables', () =>
         const hit = controller.findTableClosingOverflowOnStep(
             ctx,
             lastCell.cPos + 2,
-            r1End,
+            crossesTableExit ? tNode.nodeSize : r1End,
             Infinity,
             864,
             () => 0
